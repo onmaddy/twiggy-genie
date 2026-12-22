@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg-canvas: #FAF8F5;
+  --color-bg-surface: #FFFFFF;
+  --color-bg-subtle: #F3EFEA;
+  --color-bg-accent-tint: #FFF2EB;
+  --color-border-subtle: #E6DFD7;
+  --color-border-strong: #CFC5BA;
+  --color-text-primary: #1C1917;
+  --color-text-secondary: #524B44;
+  --color-text-muted: #6B635B;
+  --color-brand-primary: #CC3D00;
+  --color-brand-hover: #AD3300;
+  --color-brand-text: #B83600;
+  --color-brand-glow: #FF5200;
+  --color-veg-green: #15803D;
+  --color-veg-tint: #ECFDF3;
+  --color-nonveg-brown: #8C3B1A;
+  --color-nonveg-tint: #FDF2ED;
+  --color-egg-amber: #9A5B00;
+  --color-egg-tint: #FEF8E7;
+  --color-jain-teal: #0F766E;
+  --color-jain-tint: #F0FDFA;
+  --color-guardrail-text: #B42318;
+  --color-guardrail-bg: #FEF3F2;
+  --color-guardrail-border: #FECDCA;
+  --color-warn-text: #92400E;
+  --color-warn-bg: #FFFBEB;
+  --color-warn-border: #F59E0B;
+  --color-info-text: #1D4ED8;
+  --color-info-bg: #EFF6FF;
+
+  --font-display: "Bricolage Grotesque", "DM Sans", sans-serif;
+  --font-sans: "DM Sans", "Noto Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --radius-card: 12px;
+  --radius-button: 8px;
+  --radius-pill: 9999px;
+  --radius-input: 12px;
+}
+
+body {
+  background-color: var(--color-bg-canvas);
+  color: var(--color-text-primary);
+  font-family: var(--font-sans);
+}
