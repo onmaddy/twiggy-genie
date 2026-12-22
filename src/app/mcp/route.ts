@@ -112,7 +112,7 @@ const mcpHandler = createMcpHandler((server) => {
     "preview_order",
     {
       title: "Preview Order",
-      description: "Preview the cart as an order: total, ETA, and whether high-value confirmation is required.",
+      description: "Preview the cart as an order: total, ETA, and a single-use confirmation_id required by place_order.",
       inputSchema: z.object({}),
     },
     async (_args, ctx) => {
@@ -129,9 +129,15 @@ const mcpHandler = createMcpHandler((server) => {
     "place_order",
     {
       title: "Place Order",
-      description: "Place the cart as an order. Orders above ₹2,000 require confirm: true.",
+      description: "Place the cart using a valid, unexpired confirmation_id from preview_order. Totals above ₹2,000 require confirm_high_value: true.",
       inputSchema: z.object({
-        confirm: z.boolean().optional().describe("Required when total exceeds ₹2,000"),
+        // Optional in the schema so missing confirmation_id is rejected by the
+        // handler with structured JSON (MISSING_CONFIRMATION_ID), not a raw 400.
+        confirmation_id: z.string().optional().describe("Single-use confirmation_id returned by preview_order"),
+        confirm_high_value: z
+          .boolean()
+          .optional()
+          .describe("Explicit second confirmation required when total exceeds ₹2,000"),
       }),
     },
     async (args, ctx) => {

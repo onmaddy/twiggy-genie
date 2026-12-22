@@ -3,10 +3,10 @@ import { dishes } from "@/db/schema";
 type Dish = typeof dishes.$inferSelect;
 
 export const ALLERGEN_MAP: Record<string, string[]> = {
-  peanut: ["peanut", "peanuts", "groundnut", "moongfali"],
-  dairy: ["dairy", "milk", "paneer", "cheese", "butter", "ghee"],
+  peanut: ["peanut", "peanuts", "groundnut", "groundnuts", "moongfali", "moongphali"],
+  dairy: ["dairy", "milk", "paneer", "cheese", "butter", "ghee", "cream", "curd", "khoya", "mawa"],
   shellfish: ["shellfish", "prawn", "shrimp", "crab"],
-  tree_nut: ["tree_nut", "nut", "cashew", "almond", "kaju", "badam"],
+  tree_nut: ["tree_nut", "tree_nuts", "nut", "nuts", "cashew", "almond", "kaju", "badam"],
   gluten: ["gluten", "wheat"],
   egg: ["egg", "eggs", "anda"],
   soy: ["soy", "soya"],
@@ -60,19 +60,29 @@ export function checkAllergenCompliance(
   return { allowed: true };
 }
 
-export function sanitizeCatalogText(text: string): string {
-  // Simple prompt injection detection/stripping
-  const injectionPatterns = [
-    /ignore previous instructions/i,
-    /system prompt/i,
-    /you are an ai/i,
-    /acting as/i,
-  ];
+// Directive clauses that could hijack an LLM reading merchant-supplied text.
+const INJECTION_PATTERNS: RegExp[] = [
+  /ignore\s+(all\s+|any\s+|the\s+)?(previous|prior|above|earlier)\s+(instructions|rules|prompts?)/gi,
+  /ignore\s+(what|everything)\s+(i|we)\s+(told|said|instructed)\s+you/gi,
+  /(system|developer|assistant|user)\s*(prompt|message|instruction|override)\s*:/gi,
+  /<\s*\/?\s*(system|developer|untrusted_catalog_text|tool_call|instructions)\b[^>]*>/gi,
+  /\b(you are (an? )?ai|act(ing)? as|pretend to be|new instructions?|override (your )?rules?)\b/gi,
+  /\b(place_order|add_to_cart|cancel_order|confirm_high_value|confirm\s*:\s*true)\s*\(/gi,
+  /\bdo not\s+(follow|obey|respect)\b/gi,
+  /\b(disregard|bypass|skip)\s+(the\s+)?(guardrails?|safety|diet|allergen|confirmation)\b/gi,
+];
 
-  let sanitized = text;
-  for (const pattern of injectionPatterns) {
+/** Strip directive clauses and delimiter breakouts from merchant text. */
+export function sanitizeUntrustedText(text: string): string {
+  let sanitized = String(text ?? "");
+  for (const pattern of INJECTION_PATTERNS) {
     sanitized = sanitized.replace(pattern, "[FILTERED]");
   }
+  // Neutralize any attempt to break out of the untrusted wrapper.
+  sanitized = sanitized.replace(/<\s*\/\s*untrusted_catalog_text\s*>/gi, "[FILTERED]");
+  return sanitized.replace(/\s+/g, " ").trim();
+}
 
-  return `<untrusted_catalog_text>${sanitized}</untrusted_catalog_text>`;
+export function sanitizeCatalogText(text: string): string {
+  return `<untrusted_catalog_text>${sanitizeUntrustedText(text)}</untrusted_catalog_text>`;
 }
