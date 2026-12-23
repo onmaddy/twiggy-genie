@@ -124,7 +124,7 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, JSONSchema> = {
   get_menu: {
     type: "object",
     properties: {
-      restaurantId: S.str("Restaurant id (e.g. R001)"),
+      restaurantId: S.str("Exact restaurant id returned by search_restaurants in the current turn; never guess or fabricate an id"),
       diet: S.diet("Diet filter"),
       spiceLevel: S.int("Max spice level", 1, 5),
       allergen_safety: S.bool("Strip dishes unsafe for the user's allergens (default true)"),
@@ -138,7 +138,7 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, JSONSchema> = {
   add_to_cart: {
     type: "object",
     properties: {
-      dishId: S.str("Dish id (e.g. D0001)"),
+      dishId: S.str("Exact dish id returned by get_menu in the current turn for the dish the user picked; never guess or fabricate an id"),
       quantity: S.int("Quantity to add", 1),
     },
     required: ["dishId"],

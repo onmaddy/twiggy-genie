@@ -60,6 +60,7 @@ export function isRateLimitError(err: unknown): boolean {
 const MAX_BACKOFF_MS = 8_000;
 const MAX_TOTAL_429_WAIT_MS = 10_000; // Bounded so fallback happens promptly
 const MAX_429_RETRIES = 1;
+const MAX_5XX_RETRIES = 1;
 const DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 
 function sleep(ms: number) {
@@ -93,16 +94,19 @@ async function fetchWithProviderRetry(
   label: ProviderLabel
 ): Promise<Response> {
   let waitedMs = 0;
-  for (let attempt = 0; attempt <= MAX_429_RETRIES; attempt++) {
+  let retries429 = 0;
+  let retries5xx = 0;
+  while (true) {
     const res = await fetch(url, buildInit());
     if (res.ok) return res;
 
     const detail = (await res.text()).slice(0, 800);
     if (res.status === 429) {
       const delay = parseRetryAfterMs(res, detail);
-      if (attempt === MAX_429_RETRIES || waitedMs + delay > MAX_TOTAL_429_WAIT_MS) {
+      if (retries429 >= MAX_429_RETRIES || waitedMs + delay > MAX_TOTAL_429_WAIT_MS) {
         throw new ProviderHttpError(label, 429, true, "rate_limit", detail);
       }
+      retries429++;
       console.warn(`[agent-provider] ${label} HTTP 429; retrying in ${(delay / 1000).toFixed(1)}s`);
       await sleep(delay);
       waitedMs += delay;
@@ -112,11 +116,18 @@ async function fetchWithProviderRetry(
       throw new ProviderHttpError(label, 404, true, "model_not_found", detail);
     }
     if (res.status >= 500) {
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && retries5xx < MAX_5XX_RETRIES) {
+        const delay = 1500 + Math.floor(Math.random() * 500);
+        retries5xx++;
+        console.warn(`[agent-provider] ${label} HTTP ${res.status}; transient retry in ${(delay / 1000).toFixed(2)}s`);
+        await sleep(delay);
+        waitedMs += delay;
+        continue;
+      }
       throw new ProviderHttpError(label, res.status, true, "server_error", detail);
     }
     throw new ProviderHttpError(label, res.status, false, "http_error", detail);
   }
-  throw new ProviderHttpError(label, 429, true, "rate_limit", "retry budget exhausted");
 }
 
 async function* parseSse(res: Response): AsyncGenerator<Record<string, unknown>> {
@@ -392,15 +403,16 @@ class GroqProvider implements ChatProvider {
         ...(includeReasoningFormat ? { reasoning_format: "hidden" } : {}),
       });
 
-    const streamOnce = async (maxTokens: number) => {
+    const streamOnce = async (maxTokens: number, includeReasoningFormat = true) => {
       try {
         return await fetchWithProviderRetry(
           url,
-          () => ({ method: "POST", headers, body: makeBody(maxTokens, true) }),
+          () => ({ method: "POST", headers, body: makeBody(maxTokens, includeReasoningFormat) }),
           this.label
         );
       } catch (err) {
         if (
+          includeReasoningFormat &&
           err instanceof ProviderHttpError &&
           err.status === 400 &&
           /reasoning_format|unrecognized|unexpected|extra_forbidden|not supported|unknown/i.test(err.detail)
@@ -423,9 +435,9 @@ class GroqProvider implements ChatProvider {
       const msg = err instanceof Error ? err.message : String(err);
       if (/empty_model_completion(?::length)?/i.test(msg)) {
         console.warn(
-          `[agent-provider] ${this.label} empty completion (${msg}); retrying once with max_completion_tokens=3200`
+          `[agent-provider] ${this.label} empty completion (${msg}); retrying once with max_completion_tokens=3200 without reasoning_format`
         );
-        const retry = await streamOnce(3200);
+        const retry = await streamOnce(3200, false);
         yield* parseOpenAiStream(retry, options);
         return;
       }

@@ -213,6 +213,7 @@ export async function POST(req: Request) {
         const successes: SuccessfulAction[] = [];
         const menuCache = new Map<string, string>();
         const searchCache = new Map<string, string>();
+        const verifiedDishIds = new Set<string>();
 
         for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
           // Fresh cart + order history on every provider turn.
@@ -380,6 +381,36 @@ export async function POST(req: Request) {
               continue;
             }
 
+            // Reject fabricated/placeholder dishIds not grounded in this turn's tools,
+            // server-built cart/history context, or explicit user text.
+            if (name === "add_to_cart") {
+              const requestedDishId =
+                typeof rawArgs.dishId === "string" ? rawArgs.dishId.trim() : "";
+              const escapedId = requestedDishId.replace(/[.*+?^${}()|[\]\\]/g, "\\            // Per-turn memoization for duplicate get_menu / search_restaurants calls.");
+              const idBoundary = requestedDishId ? new RegExp(`\\b${escapedId}\\b`) : null;
+              const inTrustedContext =
+                idBoundary !== null &&
+                (idBoundary.test(messages[0]?.content ?? "") || idBoundary.test(latestUserText));
+              if (!requestedDishId || (!verifiedDishIds.has(requestedDishId) && !inTrustedContext)) {
+                const rejection = guardrailRejection(
+                  "UNVERIFIED_DISH_ID",
+                  "Dish id was not verified in this turn. Previous turns' tool outputs are not kept in history. First call search_restaurants (if needed) and get_menu (keeping any stated max_price or filters from the conversation), then call add_to_cart with an exact id from safe_dishes."
+                );
+                const text = rejection.content[0].text;
+                send({
+                  type: "tool_trace",
+                  name,
+                  argsSummary: summarizeArgs(name, rawArgs),
+                  result: JSON.parse(text),
+                  errorCode: "UNVERIFIED_DISH_ID",
+                  isError: true,
+                  durationMs: 0,
+                });
+                toolMessages.push({ role: "tool", toolCallId: call.id, name, content: text });
+                continue;
+              }
+            }
+
             // Per-turn memoization for duplicate get_menu / search_restaurants calls.
             if (name === "get_menu" || name === "search_restaurants") {
               const key = name === "get_menu" ? menuCacheKey(rawArgs) : searchCacheKey(rawArgs);
@@ -404,7 +435,34 @@ export async function POST(req: Request) {
               latestUserText,
             });
             if (!trace.isError) {
-              if (name === "get_menu") menuCache.set(menuCacheKey(rawArgs), resultText);
+              if (name === "get_menu") {
+                menuCache.set(menuCacheKey(rawArgs), resultText);
+                try {
+                  const parsed = JSON.parse(resultText);
+                  const list = Array.isArray(parsed?.safe_dishes)
+                    ? parsed.safe_dishes
+                    : Array.isArray(parsed?.dishes)
+                    ? parsed.dishes.filter((d: { isSafeForUser?: boolean }) => Boolean(d?.isSafeForUser))
+                    : [];
+                  for (const d of list) {
+                    if (d?.id != null) verifiedDishIds.add(String(d.id));
+                  }
+                } catch {
+                  // Ignore non-JSON tool results.
+                }
+              }
+              if (name === "view_cart") {
+                try {
+                  const parsed = JSON.parse(resultText);
+                  if (Array.isArray(parsed?.items)) {
+                    for (const item of parsed.items) {
+                      if (item?.dishId != null) verifiedDishIds.add(String(item.dishId));
+                    }
+                  }
+                } catch {
+                  // Ignore non-JSON tool results.
+                }
+              }
               if (name === "search_restaurants") searchCache.set(searchCacheKey(rawArgs), resultText);
               if (name === "preview_order") {
                 const rawRes = (trace.result ?? null) as Record<string, unknown> | null;
