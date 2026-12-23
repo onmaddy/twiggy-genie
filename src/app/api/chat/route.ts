@@ -155,17 +155,23 @@ export async function POST(req: Request) {
             return;
           } catch (err) {
             const next = chain[chainIndex + 1];
-            if (!isFallbackError(err) || !next) throw err;
+            const msg = err instanceof Error ? err.message : String(err);
+            const emptyCompletion = /empty_model_completion/i.test(msg);
+            if ((!isFallbackError(err) && !emptyCompletion) || !next) throw err;
+            const reason = (err as any)?.reason ?? (emptyCompletion ? "empty_completion" : "unknown");
+            const status = (err as any)?.status ?? 0;
             console.warn(
-              `[agent-provider] ${current.label} ${err.reason} (HTTP ${err.status}); falling back to ${next.label}`
+              `[agent-provider] ${current.label} ${reason}${status ? ` (HTTP ${status})` : ""} (${msg}); falling back to ${next.label}`
             );
             chainIndex++;
             send({
               type: "meta",
               provider: next.label,
               fallbackFrom: current.label,
-              reason: err.reason,
-              status: err.status,
+              fallbackTo: next.label,
+              fallbackReason: reason,
+              reason,
+              status,
             });
           }
         }
@@ -180,6 +186,25 @@ export async function POST(req: Request) {
 
         let previewCalledThisTurn = false;
         let correctionRetries = 0;
+        const prevAssistantMsg =
+          history.length >= 2 && history[history.length - 2].role === "assistant"
+            ? history[history.length - 2].content
+            : "";
+        const prevHighValuePrompt = (() => {
+          const asksHighValue =
+            /(?:above|over|>|exceeds?)\s*(?:₹|rs\.?|inr)?\s*2,?000|high[- ]value|second\s+confirmation/i.test(prevAssistantMsg) &&
+            /(?:confirm|sure|proceed|place|go ahead|yes|\?)/i.test(prevAssistantMsg);
+          if (!asksHighValue) return { asked: false, total: null as number | null };
+          const amounts = [...prevAssistantMsg.matchAll(/(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)/gi)]
+            .map((m) => Number(m[1].replace(/,/g, "")))
+            .filter((n) => Number.isFinite(n) && n > 2000);
+          return amounts.length
+            ? { asked: true, total: Math.max(...amounts) as number | null }
+            : { asked: false, total: null as number | null };
+        })();
+        const highValueSecondConfirmGranted =
+          prevHighValuePrompt.asked && EXPLICIT_CONFIRM.test(latestUserText);
+        let highValuePreviewTotal: number | null = null;
         const successes: SuccessfulAction[] = [];
         const menuCache = new Map<string, string>();
         const searchCache = new Map<string, string>();
@@ -263,7 +288,7 @@ export async function POST(req: Request) {
                 type: "tool_trace",
                 name,
                 argsSummary: summarizeArgs(name, rawArgs),
-                result: { error: "PREVIEW_GATE_VIOLATION" },
+                result: JSON.parse(text),
                 errorCode: "PREVIEW_GATE_VIOLATION",
                 isError: true,
                 durationMs: 0,
@@ -282,7 +307,7 @@ export async function POST(req: Request) {
                 type: "tool_trace",
                 name,
                 argsSummary: summarizeArgs(name, rawArgs),
-                result: { error: "CONFIRMATION_REQUIRED" },
+                result: JSON.parse(text),
                 errorCode: "CONFIRMATION_REQUIRED",
                 isError: true,
                 durationMs: 0,
@@ -291,10 +316,38 @@ export async function POST(req: Request) {
               continue;
             }
 
+            // Deterministic >₹2,000 second-confirmation gate.
+            if (name === "place_order") {
+              const wantsHighValue = rawArgs.confirm_high_value === true;
+              if ((wantsHighValue || highValuePreviewTotal !== null || (prevHighValuePrompt.total ?? 0) > 2000) && !highValueSecondConfirmGranted) {
+                const totalMsg = highValuePreviewTotal ?? prevHighValuePrompt.total;
+                const msg = totalMsg
+                  ? `Orders above ₹2,000 require a second explicit confirmation. The preview total is ₹${Number(totalMsg).toLocaleString("en-IN")}. Please reply with an explicit confirmation (e.g. "yes, confirm this order above ₹2,000") before placing it.`
+                  : "Orders above ₹2,000 require a second explicit confirmation. Please explicitly confirm the high-value total before placing the order.";
+                const rejection = guardrailRejection("HIGH_VALUE_CONFIRMATION_REQUIRED", msg);
+                const text = rejection.content[0].text;
+                send({
+                  type: "tool_trace",
+                  name,
+                  argsSummary: summarizeArgs(name, rawArgs),
+                  result: JSON.parse(text),
+                  errorCode: "HIGH_VALUE_CONFIRMATION_REQUIRED",
+                  isError: true,
+                  durationMs: 0,
+                });
+                toolMessages.push({ role: "tool", toolCallId: call.id, name, content: text });
+                continue;
+              }
+              if (highValueSecondConfirmGranted && (highValuePreviewTotal ?? prevHighValuePrompt.total ?? 0) > 2000) {
+                rawArgs.confirm_high_value = true;
+              }
+            }
+
             // Explicit secondary confirmation for >₹2,000 orders.
             if (
               name === "place_order" &&
               rawArgs.confirm_high_value === true &&
+              !highValueSecondConfirmGranted &&
               !HIGH_VALUE_EXPLICIT.test(latestUserText)
             ) {
               const rejection = guardrailRejection(
@@ -341,6 +394,13 @@ export async function POST(req: Request) {
             if (!trace.isError) {
               if (name === "get_menu") menuCache.set(menuCacheKey(rawArgs), resultText);
               if (name === "search_restaurants") searchCache.set(searchCacheKey(rawArgs), resultText);
+              if (name === "preview_order") {
+                const rawRes = (trace.result ?? null) as Record<string, unknown> | null;
+                const total = Number(rawRes?.totalAmount ?? 0);
+                if (rawRes?.requiresHighValueConfirm === true || total > 2000) {
+                  highValuePreviewTotal = Number.isFinite(total) && total > 0 ? total : highValuePreviewTotal;
+                }
+              }
               if (name === "add_to_cart" || name === "preview_order" || name === "place_order") {
                 successes.push({ name, args: rawArgs });
               }

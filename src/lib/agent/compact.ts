@@ -44,11 +44,12 @@ function compactSearchRestaurants(obj: any): unknown {
   const rows: any[] = Array.isArray(obj?.restaurants) ? obj.restaurants : [];
   const sorted = rows
     .slice()
-    .sort((a, b) => Number(b.isOpen === true) - Number(a.isOpen === true) || (a.etaMinutes ?? 999) - (b.etaMinutes ?? 999));
+    .sort((a, b) => Number(b.isOpen === true) - Number(a.isOpen === true) || (a.etaMinutes ?? 999) - (b.etaMinutes ?? 999) || (b.safeDishCount ?? 0) - (a.safeDishCount ?? 0));
   return {
     restaurants: sorted.slice(0, MAX_SEARCH_RESTAURANTS).map((r) => ({
       id: r.id,
       name: wrapMerchantText(r.name),
+      id_name: `${r.id}=${String(r.name ?? "")}`,
       cuisines: r.cuisine ? [r.cuisine] : [],
       rating: r.rating,
       eta_mins: r.etaMinutes,
@@ -57,6 +58,7 @@ function compactSearchRestaurants(obj: any): unknown {
       min_safe_dish_price: r.minSafeDishPrice,
       snippet: wrapMerchantText(r.description, SNIPPET_CHARS),
     })),
+    note: "Pick restaurants with is_open=true and safe_dish_count>0. Use get_menu(restaurantId) before naming dishes/prices.",
   };
 }
 
@@ -88,51 +90,72 @@ function compactGetMenu(obj: any, ctx: CompactContext): unknown {
   const spiceLevel = ctx.args?.spice_level != null ? Number(ctx.args.spice_level) : undefined;
   const minSpiceLevel = ctx.args?.min_spice_level != null ? Number(ctx.args.min_spice_level) : undefined;
   const allergenSafety = ctx.allergenSafety !== false;
-  const cap = Math.min(MAX_MENU_DISHES + 2, Math.max(1, Number(ctx.args?.max_items) || MAX_MENU_DISHES));
+  const cap = Math.min(12, Math.max(1, Number(ctx.args?.max_items) || MAX_MENU_DISHES));
   const explicitMatches = explicitDishMatches(dishes, ctx);
 
-  const eligible = dishes.filter((d) => {
-    if (spiceLevel !== undefined && Number(d.spiceLevel) > spiceLevel) return false;
-    if (minSpiceLevel !== undefined && Number(d.spiceLevel) < minSpiceLevel) return false;
-    if (maxPrice !== undefined && Number(d.price) > maxPrice) return false;
-    const named = explicitMatches.has(String(d.id));
-    if (requestedDiet && requestedDiet !== "nonveg" && !checkDietCompliance(requestedDiet, d).allowed) {
-      return named;
-    }
-    if (allergenSafety && !checkAllergenCompliance(ctx.user.allergens, d).allowed) {
-      return named;
-    }
-    return true;
-  });
+  const safe: any[] = [];
+  const unsafeNamed: any[] = [];
+  let unsafeFilteredOut = 0;
 
-  // Prefer safe, best-rated, affordable matches first.
-  eligible.sort(
+  for (const d of dishes) {
+    if (spiceLevel !== undefined && Number(d.spiceLevel) > spiceLevel) continue;
+    if (minSpiceLevel !== undefined && Number(d.spiceLevel) < minSpiceLevel) continue;
+    if (maxPrice !== undefined && Number(d.price) > maxPrice) continue;
+    const named = explicitMatches.has(String(d.id));
+    const dietCheck = requestedDiet && requestedDiet !== "nonveg" ? checkDietCompliance(requestedDiet, d) : { allowed: true, reason: null as string | null };
+    const allergenCheck = allergenSafety ? checkAllergenCompliance(ctx.user.allergens, d) : { allowed: true, reason: null as string | null, matched: [] as string[] };
+    const isSafe = Boolean(d.isSafeForUser) && dietCheck.allowed && allergenCheck.allowed;
+    if (isSafe) {
+      safe.push(d);
+      continue;
+    }
+    unsafeFilteredOut++;
+    if (named) {
+      const reasons = [dietCheck.reason, allergenCheck.reason].filter(Boolean).join("; ") || "not safe for profile";
+      unsafeNamed.push({ id: d.id, name: d.name, reason: reasons });
+    }
+  }
+
+  safe.sort(
     (a, b) =>
-      Number(b.isSafeForUser === true) - Number(a.isSafeForUser === true) ||
       Number(b.rating ?? 0) - Number(a.rating ?? 0) ||
       Number(a.price ?? 0) - Number(b.price ?? 0)
   );
 
   const restaurant = obj?.restaurant;
-  return {
+  const out: any = {
     restaurant: restaurant
       ? {
           id: restaurant.id,
           name: wrapMerchantText(restaurant.name),
+          id_name: `${restaurant.id}=${String(restaurant.name ?? "")}`,
           is_open: restaurant.isOpen,
         }
       : null,
-    dishes: eligible.slice(0, cap).map((d) => ({
+    safe_dishes: safe.slice(0, cap).map((d) => ({
       id: d.id,
       name: wrapMerchantText(d.name),
+      id_name: `${d.id}=${String(d.name ?? "")}`,
       price: d.price,
       spice_level: d.spiceLevel,
       badge: dietBadge(d),
       rating: d.rating,
       prep_time_mins: d.prepMinutes,
-      allergens: Array.isArray(d.allergens) ? d.allergens : [],
+      allergens: [],
+      is_safe_for_user: true,
     })),
+    unsafe_filtered_out_count: unsafeFilteredOut,
   };
+  if (maxPrice !== undefined) out.user_budget_cap_rupees = maxPrice;
+  if (unsafeNamed.length) {
+    out.unsafe_named_dishes = unsafeNamed.slice(0, 3).map((d) => ({
+      id: d.id,
+      name: wrapMerchantText(d.name),
+      reason: d.reason,
+    }));
+  }
+  out.note = "Only safe_dishes may be added. Never add unsafe/named-unsafe dishes; refuse with reason and suggest safe_dishes instead.";
+  return out;
 }
 
 function compactOrder(order: any): unknown {
@@ -219,14 +242,16 @@ export function summarizeToolResult(name: string, content: string): string {
       .join("; ");
     return `${name}: ${obj.restaurants.length} restaurants [${pairs}]`;
   }
-  if (Array.isArray(obj?.dishes)) {
-    const pairs = obj.dishes
+  if (Array.isArray(obj?.dishes) || Array.isArray(obj?.safe_dishes)) {
+    const list = Array.isArray(obj?.safe_dishes) ? obj.safe_dishes : obj.dishes;
+    const pairs = list
       .slice(0, 4)
       .map((d: any) => `${d.id}=${String(d.name ?? "").replace(/<[^>]*>/g, "")}`)
       .join("; ");
     const r = obj.restaurant;
     const rPair = r ? `${r.id}=${String(r.name ?? "").replace(/<[^>]*>/g, "")}` : "menu";
-    return `${name}: ${obj.dishes.length} safe dishes at ${rPair} [${pairs}]`;
+    const unsafe = obj?.unsafe_filtered_out_count ? `, unsafe_filtered=${obj.unsafe_filtered_out_count}` : "";
+    return `${name}: ${list.length} safe dishes at ${rPair} [${pairs}]${unsafe}`;
   }
   if (obj?.order) {
     return `${name}: order ${obj.order.id?.slice(0, 8)} status=${obj.order.status ?? "PLACED"}`;

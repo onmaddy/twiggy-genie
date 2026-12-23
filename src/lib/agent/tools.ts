@@ -112,7 +112,7 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, JSONSchema> = {
     properties: {
       query: S.str("Free-text search over name, cuisine, description"),
       cuisine: S.str("Cuisine filter (case-insensitive substring)"),
-      maxPrice: S.int("Max price band 1-4 (1=budget, 2=mid, 3=premium, 4=luxury); NOT rupees", 1, 4),
+      maxPrice: S.int("Restaurant price BAND 1-4 only (1=budget,2=mid,3=premium,4=luxury). NOT rupees. Do NOT use this for a rupee budget like \"under ₹300\".", 1, 4),
       minRating: S.num("Minimum rating", 0, 5),
       maxEtaMinutes: S.int("Max estimated delivery minutes", 1),
       diet: S.diet("Diet filter"),

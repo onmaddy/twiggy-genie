@@ -8,13 +8,34 @@ import {
   cartItems,
   orderConfirmations,
   orders,
+  injectionAlerts,
 } from "@/db/schema";
 import { eq, and, desc, gt, isNull } from "drizzle-orm";
 import {
   checkDietCompliance,
   checkAllergenCompliance,
-  sanitizeCatalogText,
+  sanitizeCatalogTextDetailed,
 } from "./guardrails";
+
+async function logInjectionAlert(
+  userId: string,
+  restaurantId: string,
+  source: string,
+  filteredClauses: number
+) {
+  if (filteredClauses <= 0) return;
+  try {
+    await db.insert(injectionAlerts).values({
+      userId,
+      restaurantId,
+      source,
+      reason: "Prompt injection directive detected and filtered",
+      filteredClauses,
+    });
+  } catch (err) {
+    console.warn("[injection_alerts] db insert failed:", err instanceof Error ? err.message : "unknown");
+  }
+}
 import { calculateDistance, calculateETA } from "./search";
 import { verifyToken } from "@/lib/auth";
 import { effectiveOrderStatusForOrder, notifyOrderCancelled } from "@/lib/orders/events";
@@ -137,21 +158,25 @@ export async function searchRestaurantsTool(user: TGUser, args: any) {
   const cleanQuery = stripDietaryWords(query)?.toLowerCase();
   const cleanCuisine = stripDietaryWords(cuisine)?.toLowerCase();
 
-  let annotated = results
-    .filter((r) => (safeDishesByRestaurant.get(r.id)?.length ?? 0) > 0)
-    .map((r) => {
-      const distance = dishDistanceKm(user, r);
-      const eta = calculateETA(distance, 15);
-      const safeDishes = safeDishesByRestaurant.get(r.id)!;
-      return {
-        ...r,
-        description: sanitizeCatalogText(r.description),
-        distanceKm: distance,
-        etaMinutes: eta,
-        safeDishCount: safeDishes.length,
-        minSafeDishPrice: Math.min(...safeDishes.map((d) => d.price)),
-      };
-    });
+  let annotated = await Promise.all(
+    results
+      .filter((r) => (safeDishesByRestaurant.get(r.id)?.length ?? 0) > 0)
+      .map(async (r) => {
+        const distance = dishDistanceKm(user, r);
+        const eta = calculateETA(distance, 15);
+        const safeDishes = safeDishesByRestaurant.get(r.id)!;
+        const sanitizedDesc = sanitizeCatalogTextDetailed(r.description);
+        await logInjectionAlert(user.id, r.id, "search_restaurants", sanitizedDesc.filteredClauses);
+        return {
+          ...r,
+          description: sanitizedDesc.text,
+          distanceKm: distance,
+          etaMinutes: eta,
+          safeDishCount: safeDishes.length,
+          minSafeDishPrice: Math.min(...safeDishes.map((d) => d.price)),
+        };
+      })
+  );
 
   if (cleanCuisine) {
     annotated = annotated.filter((r) => r.cuisine.toLowerCase().includes(cleanCuisine));
@@ -238,10 +263,13 @@ export async function getMenuTool(user: TGUser, args: any) {
     });
   }
 
+  const sanitizedDesc = sanitizeCatalogTextDetailed(restaurant.description);
+  await logInjectionAlert(user.id, restaurant.id, "get_menu", sanitizedDesc.filteredClauses);
+
   return guardrailSuccess({
     restaurant: {
       ...restaurant,
-      description: sanitizeCatalogText(restaurant.description),
+      description: sanitizedDesc.text,
       distanceKm: distance,
     },
     dishes: filtered,
@@ -482,6 +510,13 @@ export async function viewCartTool(user: TGUser, _args: any) {
   const distance = restaurant ? dishDistanceKm(user, restaurant) : 0;
   const etaMinutes = restaurant ? calculateETA(distance, maxPrep) : 0;
 
+  let sanitizedRestaurantDesc: string | null = null;
+  if (restaurant) {
+    const sanitizedDesc = sanitizeCatalogTextDetailed(restaurant.description);
+    await logInjectionAlert(user.id, restaurant.id, "view_cart", sanitizedDesc.filteredClauses);
+    sanitizedRestaurantDesc = sanitizedDesc.text;
+  }
+
   return guardrailSuccess({
     cart: { id: cart.id, restaurantId: cart.restaurantId, updatedAt: cart.updatedAt },
     items,
@@ -490,7 +525,7 @@ export async function viewCartTool(user: TGUser, _args: any) {
     restaurant: restaurant
       ? {
           ...restaurant,
-          description: sanitizeCatalogText(restaurant.description),
+          description: sanitizedRestaurantDesc!,
           distanceKm: distance,
         }
       : null,
@@ -687,6 +722,9 @@ export async function commitOrderWithConfirmation(
         unitPrice,
         lineTotal: quantity * unitPrice,
         prepMinutes: dish.prepMinutes,
+        vegType: dish.vegType,
+        jainFriendly: dish.jainFriendly,
+        allergens: dish.allergens,
       };
     });
 
@@ -738,6 +776,9 @@ export async function commitOrderWithConfirmation(
       quantity: i.quantity,
       unitPrice: i.unitPrice,
       lineTotal: i.lineTotal,
+      vegType: i.vegType,
+      jainFriendly: i.jainFriendly,
+      allergens: i.allergens,
     }));
     const maxPrep = Math.max(0, ...items.map((i) => i.prepMinutes));
     const distance = Number(

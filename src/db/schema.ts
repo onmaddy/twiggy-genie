@@ -137,3 +137,13 @@ export const orders = pgTable("orders", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
+
+export const injectionAlerts = pgTable("injection_alerts", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+  restaurantId: text("restaurant_id"),
+  source: text("source").notNull(),
+  reason: text("reason").notNull(),
+  filteredClauses: integer("filtered_clauses").notNull().default(1),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});

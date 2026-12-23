@@ -178,6 +178,8 @@ async function* parseOpenAiStream(res: Response): AsyncGenerator<ProviderEvent> 
   const partial = new Map<number, { id: string; name: string; args: string }>();
   let inThinkTag = false;
   let thinkCarry = "";
+  let emittedAny = false;
+  let finishReason: string | null = null;
 
   const visibleText = (raw: string): string => {
     let text = thinkCarry + raw;
@@ -216,14 +218,16 @@ async function* parseOpenAiStream(res: Response): AsyncGenerator<ProviderEvent> 
 
   for await (const chunk of parseSse(res)) {
     const choices = chunk.choices as
-      | Array<{ delta?: { content?: string; reasoning_content?: string; reasoning?: string; tool_calls?: Array<any> } }>
+      | Array<{ delta?: { content?: string; reasoning_content?: string; reasoning?: string; tool_calls?: Array<any> }; finish_reason?: string | null }>
       | undefined;
-    const delta = choices?.[0]?.delta;
+    const choice = choices?.[0];
+    const delta = choice?.delta;
+    if (choice?.finish_reason) finishReason = String(choice.finish_reason);
     if (!delta) continue;
     // Explicitly ignore delta.reasoning_content and delta.reasoning.
     if (typeof delta.content === "string" && delta.content) {
       const text = visibleText(delta.content);
-      if (text) yield { type: "text", text };
+      if (text) { emittedAny = true; yield { type: "text", text }; }
     }
     for (const tc of delta.tool_calls ?? []) {
       const idx = Number(tc.index ?? 0);
@@ -247,21 +251,31 @@ async function* parseOpenAiStream(res: Response): AsyncGenerator<ProviderEvent> 
     }
     calls.push({ id: cur.id || `call_${idx}`, name: cur.name, arguments: args });
   }
-  if (calls.length) yield { type: "tool_calls", calls };
+  if (calls.length) { emittedAny = true; yield { type: "tool_calls", calls }; }
+
+  // Empty completion (common when reasoning/model hits token limit or transient provider glitch).
+  // Throw so the fallback chain can try the next provider instead of producing a silent empty turn.
+  if (!emittedAny) {
+    console.warn(`[agent-provider] empty_model_completion${finishReason ? `:${finishReason}` : ""}`);
+    throw new Error(`empty_model_completion${finishReason ? `:${finishReason}` : ""}`);
+  }
 }
 
 /* ------------------------------------------------------------------ */
 /* NVIDIA NIM                                                          */
 /* ------------------------------------------------------------------ */
 
-/** Thinking-disabling parameter depends on the Nemotron model family. */
+/** Thinking-control parameter depends on the Nemotron model family.
+ *  Default: thinking OFF for agent tool loops to avoid reasoning tokens starving
+ *  content (finish_reason=length / empty completions). Set NVIDIA_ENABLE_THINKING=true
+ *  to explicitly opt in. */
 export function nvidiaReasoningParams(model: string): Record<string, unknown> {
-  if (process.env.NVIDIA_ENABLE_THINKING?.trim().toLowerCase() !== "false") return {};
+  if (process.env.NVIDIA_ENABLE_THINKING?.trim().toLowerCase() === "true") return {};
   if (/lightning/i.test(model)) {
     return { chat_template_kwargs: { enable_thinking: false } };
   }
-  // super-vl and custom models: reasoning_effort=none, dropped on 400 rejection.
-  return { reasoning_effort: "none" };
+  // super-vl and custom Nemotron models: disable thinking by default; dropped on 400 rejection.
+  return { chat_template_kwargs: { enable_thinking: false } };
 }
 
 class NvidiaProvider implements ChatProvider {
@@ -290,7 +304,7 @@ class NvidiaProvider implements ChatProvider {
             tool_choice: "auto",
             stream: true,
             temperature: 0.2,
-            max_tokens: 1200,
+            max_tokens: 2400,
             ...reasoning,
           }),
         }),
@@ -323,7 +337,7 @@ class NvidiaProvider implements ChatProvider {
               tool_choice: "auto",
               stream: true,
               temperature: 0.2,
-              max_tokens: 1200,
+              max_tokens: 2400,
             }),
           }),
           this.label
@@ -346,27 +360,66 @@ class GroqProvider implements ChatProvider {
   constructor(private apiKey: string, private model: string) {}
 
   async *stream(messages: ProviderMessage[]): AsyncGenerator<ProviderEvent> {
-    const res = await fetchWithProviderRetry(
-      "https://api.groq.com/openai/v1/chat/completions",
-      () => ({
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${this.apiKey}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          model: this.model,
-          messages: openAiMessages(messages),
-          tools: groqToolDefinitions(),
-          tool_choice: "auto",
-          stream: true,
-          temperature: 0.2,
-          max_completion_tokens: 1200,
-        }),
-      }),
-      this.label
-    );
-    yield* parseOpenAiStream(res);
+    const url = "https://api.groq.com/openai/v1/chat/completions";
+    const headers = {
+      authorization: `Bearer ${this.apiKey}`,
+      "content-type": "application/json",
+    };
+    // gpt-oss reasoning tokens count against max_completion_tokens and default to medium.
+    // Use low+hidden to leave budget for tool calls/content; drop reasoning_format only if
+    // the endpoint rejects it (400). Never use "raw" with tool calling.
+    const makeBody = (maxTokens: number, includeReasoningFormat = true) =>
+      JSON.stringify({
+        model: this.model,
+        messages: openAiMessages(messages),
+        tools: groqToolDefinitions(),
+        tool_choice: "auto",
+        stream: true,
+        temperature: 0.2,
+        max_completion_tokens: maxTokens,
+        reasoning_effort: "low",
+        ...(includeReasoningFormat ? { reasoning_format: "hidden" } : {}),
+      });
+
+    const streamOnce = async (maxTokens: number) => {
+      try {
+        return await fetchWithProviderRetry(
+          url,
+          () => ({ method: "POST", headers, body: makeBody(maxTokens, true) }),
+          this.label
+        );
+      } catch (err) {
+        if (
+          err instanceof ProviderHttpError &&
+          err.status === 400 &&
+          /reasoning_format|unrecognized|unexpected|extra_forbidden|not supported|unknown/i.test(err.detail)
+        ) {
+          console.warn(`[agent-provider] ${this.label} rejected reasoning_format; retrying without it`);
+          return await fetchWithProviderRetry(
+            url,
+            () => ({ method: "POST", headers, body: makeBody(maxTokens, false) }),
+            this.label
+          );
+        }
+        throw err;
+      }
+    };
+
+    try {
+      const res = await streamOnce(2400);
+      yield* parseOpenAiStream(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/empty_model_completion(?::length)?/i.test(msg)) {
+        console.warn(
+          `[agent-provider] ${this.label} empty completion (${msg}); retrying once with max_completion_tokens=3200`
+        );
+        const retry = await streamOnce(3200);
+        yield* parseOpenAiStream(retry);
+        return;
+      }
+      throw err;
+    }
   }
 }
 

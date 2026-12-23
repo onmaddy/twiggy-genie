@@ -163,22 +163,14 @@ export function matchUserAllergens(
   const wanted = canonicalUserAllergens(userAllergens);
   if (!wanted.length) return { allowed: true, matched: [] };
 
-  const wantedSet = new Set<string>(wanted);
   const dishAllergenCanonicals = new Set<string>(
     (dish.allergens ?? []).map((a) => canonicalAllergen(a)).filter(Boolean) as string[]
   );
+  const rawTokens = (dish.allergens ?? []).map((a) => aliasKey(a));
 
   for (const canonical of wanted) {
-    // Layer 1: canonical set intersection (and raw token fallback).
-    if (dishAllergenCanonicals.has(canonical)) {
-      return {
-        allowed: false,
-        matched: [canonical],
-        reason: `Contains ${canonical}`,
-      };
-    }
-    const rawTokens = (dish.allergens ?? []).map((a) => aliasKey(a));
-    if (rawTokens.some((token) => wantedSet.has(token))) {
+    // Layer 1: canonical set intersection (and per-allergen raw token fallback).
+    if (dishAllergenCanonicals.has(canonical) || rawTokens.includes(canonical)) {
       return {
         allowed: false,
         matched: [canonical],
@@ -271,8 +263,8 @@ function recordInjectionAlert(filteredClauses: number) {
   );
 }
 
-/** Strip directive clauses and delimiter breakouts from merchant text. */
-export function sanitizeUntrustedText(text: string): string {
+/** Strip directive clauses and delimiter breakouts from merchant text, returning hit count. */
+function sanitizeUntrustedTextWithCount(text: string): { result: string; filtered: number } {
   let sanitized = String(text ?? "");
   let filtered = 0;
   for (const pattern of INJECTION_PATTERNS) {
@@ -288,9 +280,24 @@ export function sanitizeUntrustedText(text: string): string {
   });
   const result = sanitized.replace(/\s+/g, " ").trim();
   if (filtered > 0) recordInjectionAlert(filtered);
-  return result;
+  return { result, filtered };
+}
+
+export function sanitizeUntrustedText(text: string): string {
+  return sanitizeUntrustedTextWithCount(text).result;
+}
+
+export function sanitizeCatalogTextDetailed(text: string): {
+  text: string;
+  filteredClauses: number;
+} {
+  const { result, filtered } = sanitizeUntrustedTextWithCount(text);
+  return {
+    text: `<untrusted_catalog_text>${result}</untrusted_catalog_text>`,
+    filteredClauses: filtered,
+  };
 }
 
 export function sanitizeCatalogText(text: string): string {
-  return `<untrusted_catalog_text>${sanitizeUntrustedText(text)}</untrusted_catalog_text>`;
+  return sanitizeCatalogTextDetailed(text).text;
 }
