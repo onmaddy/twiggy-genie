@@ -20,7 +20,7 @@ export async function POST(
       return NextResponse.json({ error: "not_found", message: "Order not found." }, { status: 404 });
     }
     return NextResponse.json(
-      { error: "ORDER_NOT_CANCELLABLE", message: "Order cannot be cancelled in its current status." },
+      { error: "CANNOT_CANCEL_IN_PROGRESS", message: "Order cannot be cancelled once it is in progress." },
       { status: 409 }
     );
   }

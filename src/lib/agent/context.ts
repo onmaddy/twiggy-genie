@@ -4,6 +4,7 @@ import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import { getCartPayload } from "@/lib/commerce/cartView";
 import { computeCartHash } from "@/lib/commerce/confirmations";
 import type { TGUser } from "@/lib/commerce/service";
+import { getWeatherTimeContext } from "./weather";
 
 function inr(value: number): string {
   return `₹${Math.round(value).toLocaleString("en-IN")}`;
@@ -55,6 +56,7 @@ export async function buildAgentContext(user: TGUser): Promise<string> {
     ...cartLines,
     `subtotal: ${inr(cart.totalAmount)}`,
     `eta_minutes: ${cart.etaMinutes}`,
+    `delivery_address: ${user.address ?? "Address on file in your profile"}`,
     `requires_high_value_confirm: ${cart.totalAmount > 2000}`,
     pending[0]
       ? `pending_confirmation_id: ${pending[0].confirmationId} (expires ${pending[0].expiresAt.toISOString()})`
@@ -71,11 +73,35 @@ export async function buildAgentContext(user: TGUser): Promise<string> {
     return `  - order_id=${o.id} restaurant=${o.restaurantId} status=${o.status} total=${inr(o.totalAmount)} items=[${items}] at=${o.createdAt.toISOString()}`;
   });
 
+  // Compact preference summary (top cuisines/restaurants/dishes) for quick reorder suggestions.
+  const cuisineCount = new Map<string, number>();
+  const dishCount = new Map<string, { name: string; dishId?: string; count: number }>();
+  const restCount = new Map<string, number>();
+  for (const o of recentOrders) {
+    restCount.set(o.restaurantId, (restCount.get(o.restaurantId) ?? 0) + 1);
+    const items = Array.isArray(o.itemsSnapshot) ? (o.itemsSnapshot as Array<any>) : [];
+    for (const it of items) {
+      const key = (it.name ?? it.dishId ?? "").toString();
+      if (!key) continue;
+      const prev = dishCount.get(key);
+      dishCount.set(key, { name: it.name ?? key, dishId: it.dishId, count: (prev?.count ?? 0) + Number(it.quantity ?? 1) });
+    }
+  }
+  // cuisine signal from restaurant ids in recent orders via simple label (best-effort, no extra query).
+  const topDishes = [...dishCount.values()].sort((a,b)=>b.count-a.count).slice(0,3);
+  const topRestaurants = [...restCount.entries()].sort((a,b)=>b[1]-a[1]).slice(0,2).map(([id])=>id);
+  const usualLine = topDishes.length ? `usual_safe_picks: ${topDishes.map(d=>`${d.name}${d.dishId?` [dish_id=${d.dishId}]`:''}`).join(' | ')}` : 'usual_safe_picks: none';
+  const topRestLine = topRestaurants.length ? `favorite_restaurants: ${topRestaurants.join(', ')}` : 'favorite_restaurants: none';
+
   const historyBlock = [
     "[USER_ORDER_HISTORY]",
     ...(recentOrders.length ? historyLines : ["  none"]),
+    usualLine,
+    topRestLine,
     "[/USER_ORDER_HISTORY]",
   ].join("\n");
 
-  return `${cartBlock}\n\n${historyBlock}`;
+  const weatherBlock = await getWeatherTimeContext(user.lat, user.lng, user.city);
+
+  return `${cartBlock}\n\n${historyBlock}\n\n${weatherBlock}`;
 }

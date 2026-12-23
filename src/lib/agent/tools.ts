@@ -49,6 +49,8 @@ export const TOOL_SCHEMAS: Record<ToolName, z.ZodObject<any>> = {
     allergen_safety: z.boolean().optional(),
     max_price: z.number().nonnegative().optional(),
     spice_level: z.number().int().min(1).max(5).optional(),
+    // Agent-only min spice filter: use 3 for "spicy" requests.
+    min_spice_level: z.number().int().min(1).max(5).optional(),
     max_items: z.number().int().min(1).max(10).optional(),
   }),
   add_to_cart: z.object({
@@ -110,7 +112,7 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, JSONSchema> = {
     properties: {
       query: S.str("Free-text search over name, cuisine, description"),
       cuisine: S.str("Cuisine filter (case-insensitive substring)"),
-      maxPrice: S.int("Max price band (1-4)", 1, 4),
+      maxPrice: S.int("Max price band 1-4 (1=budget, 2=mid, 3=premium, 4=luxury); NOT rupees", 1, 4),
       minRating: S.num("Minimum rating", 0, 5),
       maxEtaMinutes: S.int("Max estimated delivery minutes", 1),
       diet: S.diet("Diet filter"),
@@ -128,6 +130,7 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, JSONSchema> = {
       allergen_safety: S.bool("Strip dishes unsafe for the user's allergens (default true)"),
       max_price: S.num("Max dish price in ₹"),
       spice_level: S.int("Max dish spice level", 1, 5),
+      min_spice_level: S.int("Minimum dish spice level (1-5); use 3 for 'spicy' requests", 1, 5),
       max_items: S.int("Max compact dish items to return (1-10)", 1, 10),
     },
     required: ["restaurantId"],

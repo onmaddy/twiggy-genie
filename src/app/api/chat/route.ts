@@ -1,5 +1,6 @@
 import { getAuthUser } from "@/lib/auth";
 import { buildAgentSystemPrompt } from "@/lib/agent/systemPrompt";
+import { buildAgentContext } from "@/lib/agent/context";
 import {
   getProviderChain,
   isFallbackError,
@@ -8,7 +9,7 @@ import {
 } from "@/lib/agent/providers";
 import { compactOlderToolResults } from "@/lib/agent/compact";
 import { executeBoundTool, TOOL_NAMES, summarizeArgs, type ToolName } from "@/lib/agent/tools";
-import { guardrailRejection } from "@/lib/commerce/service";
+import { guardrailRejection, stripDietaryWords } from "@/lib/commerce/service";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -16,7 +17,26 @@ export const runtime = "nodejs";
 type IncomingMessage = { role: "user" | "assistant"; content: string };
 
 const EXPLICIT_CONFIRM = /\b(yes|confirm|confirmed|place it|place the order|go ahead|proceed|place order)\b/i;
-const MAX_TOOL_ROUNDS = 5;
+const BARE_CONFIRM = /^(yes|yep|yeah|sure|works|that works|ok|okay|fine|confirmed|confirm|go ahead|proceed|place it|place the order|sounds good)[.! ]*$/i;
+const HIGH_VALUE_EXPLICIT =
+  /\b(second|explicit)\s+confirmation\b|\bconfirm(?:ed|ing)?\b.*\b(high[\s-]?value|₹?2,?000|above|total|order)\b|\b(high[\s-]?value|₹?2,?000)\b.*\bconfirm/i;
+
+const CART_CLAIM_RE =
+  /\b(added|put|placed)\b[^.!?\n]*\b(to|in)\b[^.!?\n]*\byour cart\b|\byour cart\b[^.!?\n]*\b(now (has|contains|includes))\b/i;
+const ORDER_PLACED_CLAIM_RE =
+  /\b(order (has been|is|was)?\s*placed|placed your order|order confirmed|successfully (ordered|placed)|your order is (on its way|confirmed|placed)|order id\b)/i;
+
+const MAX_TOOL_ROUNDS = 6;
+
+type SuccessfulAction = { name: ToolName; args: Record<string, unknown> };
+
+/** Detect assistant claims of cart/order mutations that no successful tool supports. */
+function hasPhantomClaim(text: string, successes: SuccessfulAction[]): boolean {
+  if (!text.trim()) return false;
+  if (CART_CLAIM_RE.test(text) && !successes.some((s) => s.name === "add_to_cart")) return true;
+  if (ORDER_PLACED_CLAIM_RE.test(text) && !successes.some((s) => s.name === "place_order")) return true;
+  return false;
+}
 
 /** Normalized cache key for get_menu within a single chat turn. */
 function menuCacheKey(args: Record<string, unknown>): string {
@@ -28,11 +48,42 @@ function menuCacheKey(args: Record<string, unknown>): string {
     "allergen_safety",
     "max_price",
     "spice_level",
+    "min_spice_level",
     "max_items",
   ]) {
     const val = args[key];
     if (val === undefined || val === null) continue;
     normalized[key] = typeof val === "string" ? val.trim().toLowerCase() : val;
+  }
+  return JSON.stringify(
+    Object.keys(normalized)
+      .sort()
+      .map((k) => [k, normalized[k]])
+  );
+}
+
+/** Normalized cache key for search_restaurants (diet words stripped). */
+function searchCacheKey(args: Record<string, unknown>): string {
+  const normalized: Record<string, unknown> = {};
+  for (const key of [
+    "query",
+    "cuisine",
+    "maxPrice",
+    "minRating",
+    "maxEtaMinutes",
+    "diet",
+    "spiceLevel",
+    "city",
+    "openOnly",
+  ]) {
+    const val = args[key];
+    if (val === undefined || val === null) continue;
+    if (key === "query" || key === "cuisine") {
+      const cleaned = stripDietaryWords(val);
+      if (cleaned) normalized[key] = cleaned.toLowerCase();
+    } else {
+      normalized[key] = typeof val === "string" ? val.trim().toLowerCase() : val;
+    }
   }
   return JSON.stringify(
     Object.keys(normalized)
@@ -128,28 +179,60 @@ export async function POST(req: Request) {
         ];
 
         let previewCalledThisTurn = false;
+        let correctionRetries = 0;
+        const successes: SuccessfulAction[] = [];
         const menuCache = new Map<string, string>();
+        const searchCache = new Map<string, string>();
 
         for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
           // Fresh cart + order history on every provider turn.
           messages[0] = { role: "system", content: await buildAgentSystemPrompt(user) };
 
           let emittedToolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
+          let roundText = "";
           for await (const event of streamWithFallback(compactOlderToolResults(messages))) {
+            // Text emitted on tool-call rounds is speculative pre-tool narration;
+            // suppress it so stale speculation never leaks into follow-up rounds.
             if (event.type === "text") {
-              send({ type: "text", text: event.text });
+              roundText += event.text;
             } else if (event.type === "tool_calls") {
               emittedToolCalls = event.calls;
             }
           }
 
-          if (!emittedToolCalls.length) break;
+          if (!emittedToolCalls.length) {
+            // §1a: backend guard against phantom cart/order claims.
+            if (hasPhantomClaim(roundText, successes)) {
+              if (correctionRetries < 1) {
+                correctionRetries++;
+                messages.push({ role: "assistant", content: roundText });
+                messages.push({
+                  role: "user",
+                  content: `[SERVER_GUARDRAIL] Your previous reply claimed a cart or order action without a successful matching tool call in this turn. Never claim an action unless the tool succeeded. ${await buildAgentContext(user)}\nGive one clean grounded reply now, or call the required tool.`,
+                });
+                continue;
+              }
+              const liveState = await buildAgentContext(user);
+              send({
+                type: "text",
+                text: `I couldn't verify that cart or order change — no matching tool call succeeded. Here is the live server state:\n\n${liveState}`,
+              });
+              break;
+            }
+            if (roundText) send({ type: "text", text: roundText });
+            break;
+          }
 
           const toolMessages: ProviderMessage[] = [];
           for (const call of emittedToolCalls) {
             const rawArgs = { ...(call.arguments ?? {}) };
             delete rawArgs.user_id; // Never accept user_id from the LLM.
             const name = call.name as ToolName;
+
+            // Bare confirmation ("works", "sure") means quantity=1, never carry over qty=2.
+            if (name === "add_to_cart" && BARE_CONFIRM.test(latestUserText)) {
+              rawArgs.quantity = 1;
+            }
 
             if (!TOOL_NAMES.includes(name)) {
               const rejection = guardrailRejection("UNKNOWN_TOOL", `Tool ${call.name} is not available.`);
@@ -208,9 +291,35 @@ export async function POST(req: Request) {
               continue;
             }
 
-            if (name === "get_menu") {
-              const cacheKey = menuCacheKey(rawArgs);
-              const cached = menuCache.get(cacheKey);
+            // Explicit secondary confirmation for >₹2,000 orders.
+            if (
+              name === "place_order" &&
+              rawArgs.confirm_high_value === true &&
+              !HIGH_VALUE_EXPLICIT.test(latestUserText)
+            ) {
+              const rejection = guardrailRejection(
+                "HIGH_VALUE_CONFIRMATION_REQUIRED",
+                "Orders above ₹2,000 require an explicit second confirmation of the high-value total before confirm_high_value: true."
+              );
+              const text = rejection.content[0].text;
+              send({
+                type: "tool_trace",
+                name,
+                argsSummary: summarizeArgs(name, rawArgs),
+                result: { error: "HIGH_VALUE_CONFIRMATION_REQUIRED" },
+                errorCode: "HIGH_VALUE_CONFIRMATION_REQUIRED",
+                isError: true,
+                durationMs: 0,
+              });
+              toolMessages.push({ role: "tool", toolCallId: call.id, name, content: text });
+              continue;
+            }
+
+            // Per-turn memoization for duplicate get_menu / search_restaurants calls.
+            if (name === "get_menu" || name === "search_restaurants") {
+              const key = name === "get_menu" ? menuCacheKey(rawArgs) : searchCacheKey(rawArgs);
+              const cache = name === "get_menu" ? menuCache : searchCache;
+              const cached = cache.get(key);
               if (cached !== undefined) {
                 send({
                   type: "tool_trace",
@@ -229,8 +338,12 @@ export async function POST(req: Request) {
             const { trace, resultText } = await executeBoundTool(user, name, rawArgs, {
               latestUserText,
             });
-            if (name === "get_menu" && !trace.isError) {
-              menuCache.set(menuCacheKey(rawArgs), resultText);
+            if (!trace.isError) {
+              if (name === "get_menu") menuCache.set(menuCacheKey(rawArgs), resultText);
+              if (name === "search_restaurants") searchCache.set(searchCacheKey(rawArgs), resultText);
+              if (name === "add_to_cart" || name === "preview_order" || name === "place_order") {
+                successes.push({ name, args: rawArgs });
+              }
             }
             send(trace);
             toolMessages.push({ role: "tool", toolCallId: call.id, name, content: resultText });

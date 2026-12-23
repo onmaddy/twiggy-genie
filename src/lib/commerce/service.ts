@@ -1,5 +1,5 @@
 import { createHash } from "crypto";
-import { db } from "@/db";
+import { db, pool } from "@/db";
 import {
   users,
   restaurants,
@@ -17,10 +17,10 @@ import {
 } from "./guardrails";
 import { calculateDistance, calculateETA } from "./search";
 import { verifyToken } from "@/lib/auth";
-import { notifyOrderCancelled } from "@/lib/orders/events";
+import { effectiveOrderStatusForOrder, notifyOrderCancelled } from "@/lib/orders/events";
 
 export const HIGH_VALUE_THRESHOLD = 2000; // ₹2,000 double-confirm threshold
-export const CONFIRM_TTL_MINUTES = 30;
+export const CONFIRM_TTL_MINUTES = 5;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type TGUser = typeof users.$inferSelect;
@@ -79,44 +79,89 @@ function dishDistanceKm(user: TGUser, restaurant: TRestaurant) {
   return Number(calculateDistance(user.lat, user.lng, restaurant.lat, restaurant.lng).toFixed(2));
 }
 
+/** Standalone dietary words must never be matched as restaurant/cuisine text;
+ *  diet is enforced deterministically from the authenticated user profile. */
+const DIETARY_WORDS_RE =
+  /\b(jain|jains|veg|vegetarian|vegetarians|nonveg|non-veg|nonvegetarian|egg|eggs|eggetarian)\b/gi;
+
+export function stripDietaryWords(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value.replace(DIETARY_WORDS_RE, " ").replace(/\s+/g, " ").trim();
+  return cleaned || undefined;
+}
+
 /* ------------------------------------------------------------------ */
 /* search_restaurants                                                 */
 /* ------------------------------------------------------------------ */
 
 export async function searchRestaurantsTool(user: TGUser, args: any) {
-  const { query, cuisine, maxPrice, minRating, maxEtaMinutes, diet: _diet, spiceLevel: _spiceLevel, city, openOnly } = args ?? {};
+  const {
+    query,
+    cuisine,
+    maxPrice,
+    minRating,
+    maxEtaMinutes,
+    diet,
+    spiceLevel,
+    min_spice_level,
+    city,
+    openOnly,
+  } = args ?? {};
   const searchCity = (city || user.city).trim();
 
-  // Build filters with proper drizzle operators
   let filters: any = eq(restaurants.city, searchCity);
   if (openOnly === true) filters = and(filters, eq(restaurants.isOpen, true));
 
   const results = await db.select().from(restaurants).where(filters);
+  const cityDishes = await db
+    .select()
+    .from(dishes)
+    .innerJoin(restaurants, eq(dishes.restaurantId, restaurants.id))
+    .where(eq(restaurants.city, searchCity));
 
-  let annotated = results.map((r) => {
-    const distance = dishDistanceKm(user, r);
-    const eta = calculateETA(distance, 15);
-    return {
-      ...r,
-      description: sanitizeCatalogText(r.description),
-      distanceKm: distance,
-      etaMinutes: eta,
-    };
-  });
-
-  // Client-side filters (diet/spice are dish-level; restaurant-level filters applied here).
-  if (cuisine) {
-    annotated = annotated.filter((r) =>
-      r.cuisine.toLowerCase().includes((cuisine as string).toLowerCase())
-    );
+  const safeDishesByRestaurant = new Map<string, TDish[]>();
+  for (const row of cityDishes) {
+    const d = row.dishes as TDish;
+    if (!checkDietCompliance(user.diet, d).allowed) continue;
+    if (diet && diet !== "nonveg" && !checkDietCompliance(diet, d).allowed) continue;
+    if (!checkAllergenCompliance(user.allergens, d).allowed) continue;
+    if (spiceLevel != null && Number(d.spiceLevel) > Number(spiceLevel)) continue;
+    if (min_spice_level != null && Number(d.spiceLevel) < Number(min_spice_level)) continue;
+    const list = safeDishesByRestaurant.get(d.restaurantId) ?? [];
+    list.push(d);
+    safeDishesByRestaurant.set(d.restaurantId, list);
   }
-  if (query) {
-    const q = (query as string).toLowerCase();
+
+  // Strip standalone dietary words so "jain food" / "veg dinner" never filter
+  // on restaurant names or cuisines; the user's profile enforces diet instead.
+  const cleanQuery = stripDietaryWords(query)?.toLowerCase();
+  const cleanCuisine = stripDietaryWords(cuisine)?.toLowerCase();
+
+  let annotated = results
+    .filter((r) => (safeDishesByRestaurant.get(r.id)?.length ?? 0) > 0)
+    .map((r) => {
+      const distance = dishDistanceKm(user, r);
+      const eta = calculateETA(distance, 15);
+      const safeDishes = safeDishesByRestaurant.get(r.id)!;
+      return {
+        ...r,
+        description: sanitizeCatalogText(r.description),
+        distanceKm: distance,
+        etaMinutes: eta,
+        safeDishCount: safeDishes.length,
+        minSafeDishPrice: Math.min(...safeDishes.map((d) => d.price)),
+      };
+    });
+
+  if (cleanCuisine) {
+    annotated = annotated.filter((r) => r.cuisine.toLowerCase().includes(cleanCuisine));
+  }
+  if (cleanQuery) {
     annotated = annotated.filter(
       (r) =>
-        r.name.toLowerCase().includes(q) ||
-        r.cuisine.toLowerCase().includes(q) ||
-        r.description.toLowerCase().includes(q)
+        r.name.toLowerCase().includes(cleanQuery) ||
+        r.cuisine.toLowerCase().includes(cleanQuery) ||
+        r.description.toLowerCase().includes(cleanQuery)
     );
   }
   if (minRating != null) {
@@ -139,7 +184,7 @@ export async function searchRestaurantsTool(user: TGUser, args: any) {
 /* ------------------------------------------------------------------ */
 
 export async function getMenuTool(user: TGUser, args: any) {
-  const { restaurantId, diet, spiceLevel } = args ?? {};
+  const { restaurantId, diet, spiceLevel, min_spice_level } = args ?? {};
 
   const [restaurant] = await db
     .select()
@@ -180,10 +225,16 @@ export async function getMenuTool(user: TGUser, args: any) {
   if (spiceLevel != null) {
     filtered = filtered.filter((d) => d.spiceLevel <= Number(spiceLevel));
   }
+  if (min_spice_level != null) {
+    filtered = filtered.filter((d) => d.spiceLevel >= Number(min_spice_level));
+  }
   if (diet && diet !== "nonveg") {
     filtered = filtered.filter((d) => {
-      const check = checkDietCompliance(diet, d);
-      return check.allowed;
+      // Never loosen the authenticated user's diet via an explicit tool argument.
+      return (
+        checkDietCompliance(user.diet, d).allowed &&
+        checkDietCompliance(diet, d).allowed
+      );
     });
   }
 
@@ -330,7 +381,10 @@ export async function addToCartTool(user: TGUser, args: any) {
   }
   const allergenCheck = checkAllergenCompliance(user.allergens, dish);
   if (!allergenCheck.allowed) {
-    return guardrailRejection("ALLERGEN_VIOLATION", allergenCheck.reason || "Dish contains an allergen you are allergic to.");
+    return guardrailRejection(
+      "ALLERGEN_VIOLATION",
+      `${allergenCheck.reason || "Contains a declared allergen"} (${allergenCheck.matched.join(", ")}).`
+    );
   }
 
   const cart = await getOrCreateCart(user);
@@ -399,6 +453,8 @@ export async function viewCartTool(user: TGUser, _args: any) {
   const items = rows.map((r) => {
     const d = r.dish as TDish;
     const lineTotal = r.item.quantity * r.item.unitPrice;
+    const dietCheck = checkDietCompliance(user.diet, d);
+    const allergenCheck = checkAllergenCompliance(user.allergens, d);
     return {
       cartItemId: r.item.id,
       dishId: d.id,
@@ -410,13 +466,9 @@ export async function viewCartTool(user: TGUser, _args: any) {
       jainFriendly: d.jainFriendly,
       spiceLevel: d.spiceLevel,
       allergens: d.allergens,
-      isSafeForUser:
-        checkDietCompliance(user.diet, d).allowed &&
-        checkAllergenCompliance(user.allergens, d).allowed,
-      dietViolation: checkDietCompliance(user.diet, d).allowed ? null : checkDietCompliance(user.diet, d).reason,
-      allergenViolations: checkAllergenCompliance(user.allergens, d).allowed
-        ? []
-        : [checkAllergenCompliance(user.allergens, d).reason],
+      isSafeForUser: dietCheck.allowed && allergenCheck.allowed,
+      dietViolation: dietCheck.allowed ? null : dietCheck.reason,
+      allergenViolations: allergenCheck.allowed ? [] : [allergenCheck.reason],
       prepMinutes: d.prepMinutes,
     };
   });
@@ -444,6 +496,7 @@ export async function viewCartTool(user: TGUser, _args: any) {
       : null,
     etaMinutes,
     requiresHighValueConfirm: totalAmount > HIGH_VALUE_THRESHOLD,
+    deliveryAddress: user.address ?? "Address on file in your profile",
   });
 }
 
@@ -464,18 +517,18 @@ export async function issueOrderConfirmation(user: TGUser) {
   const now = new Date();
 
   // Invalidate all earlier unused confirmations for this user so only the latest preview is live.
-  await db
-    .update(orderConfirmations)
-    .set({ usedAt: now })
-    .where(
-      and(
-        eq(orderConfirmations.userId, user.id),
-        isNull(orderConfirmations.usedAt)
-      )
-    );
+  await pool.query(
+    "UPDATE order_confirmations SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL",
+    [user.id]
+  );
 
   const requiresHighValueConfirm = payload.totalAmount > HIGH_VALUE_THRESHOLD;
-  const expiresAt = new Date(now.getTime() + CONFIRM_TTL_MINUTES * 60 * 1000);
+  // Use DB clock for expires_at to avoid JS/DB clock skew (timestamp without tz).
+  const expiresRes = await pool.query(
+    "SELECT (NOW() + ($1::text || ' minutes')::interval) AS expires_at",
+    [String(CONFIRM_TTL_MINUTES)]
+  );
+  const expiresAt = new Date(expiresRes.rows[0].expires_at);
   const [confirmation] = await db
     .insert(orderConfirmations)
     .values({
@@ -506,12 +559,47 @@ export async function previewOrderTool(user: TGUser, _args: any) {
 }
 
 /* ------------------------------------------------------------------ */
-/* place_order                                                        */
+/* place_order — single atomic transaction                              */
 /* ------------------------------------------------------------------ */
+
+class GuardrailAbort extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+type TxDish = {
+  id: string;
+  restaurantId: string;
+  name: string;
+  vegType: "veg" | "egg" | "nonveg";
+  jainFriendly: boolean;
+  spiceLevel: number;
+  allergens: string[];
+  price: number;
+  prepMinutes: number;
+  rating: number;
+};
+
+function rowToDish(row: Record<string, any>): TxDish {
+  return {
+    id: row.d_id,
+    restaurantId: String(row.restaurant_id ?? ""),
+    name: row.name,
+    vegType: row.veg_type,
+    jainFriendly: Boolean(row.jain_friendly),
+    spiceLevel: Number(row.spice_level),
+    allergens: Array.isArray(row.allergens) ? row.allergens : [],
+    price: Number(row.price),
+    prepMinutes: Number(row.prep_minutes),
+    rating: Number(row.rating),
+  };
+}
 
 /**
  * Strict order commit: requires a live, unused, unexpired confirmation_id issued by
- * preview_order for this exact user and current cart hash. Never auto-mints one.
+ * preview_order for this exact user and current cart hash. All checks and writes
+ * happen inside a single Postgres transaction with SELECT ... FOR UPDATE.
  */
 export async function commitOrderWithConfirmation(
   user: TGUser,
@@ -520,108 +608,187 @@ export async function commitOrderWithConfirmation(
   const rawId =
     args?.confirmation_id !== undefined ? args.confirmation_id : (args as any)?.confirmationId;
   const confirmationId = typeof rawId === "string" ? rawId.trim() : "";
-  if (!confirmationId) {
-    return guardrailRejection("MISSING_CONFIRMATION_ID", "A confirmation_id from preview_order is required.");
-  }
   if (!UUID_RE.test(confirmationId)) {
-    return guardrailRejection("INVALID_CONFIRMATION_ID", "A valid confirmation_id from preview_order is required.");
+    return guardrailRejection("INVALID_CONFIRMATION", "A valid confirmation_id from preview_order is required.");
   }
 
-  // Scoped by user.id so another user's confirmation is indistinguishable from forged.
-  const [confirmation] = await db
-    .select()
-    .from(orderConfirmations)
-    .where(and(eq(orderConfirmations.confirmationId, confirmationId), eq(orderConfirmations.userId, user.id)))
-    .limit(1);
-  if (!confirmation) {
-    return guardrailRejection("INVALID_CONFIRMATION_ID", "Confirmation id not found for your account. Run preview_order first.");
-  }
-  if (confirmation.usedAt) {
-    return guardrailRejection("CONFIRMATION_USED", "This confirmation_id has already been used. Run preview_order again.");
-  }
-  const now = new Date();
-  if (confirmation.expiresAt <= now) {
-    return guardrailRejection("CONFIRMATION_EXPIRED", "This confirmation_id has expired. Run preview_order again.");
-  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
 
-  const loaded = await loadCompliantCart(user);
-  if (!loaded.ok) return loaded.rejection;
-  const { payload, restaurant } = loaded;
-
-  const currentHash = computeCartHash(
-    payload.cart!.restaurantId,
-    payload.items.map((i) => ({ dishId: i.dishId, quantity: i.quantity }))
-  );
-  if (currentHash !== confirmation.cartHash || payload.totalAmount !== confirmation.totalAmount) {
-    return guardrailRejection("CART_HASH_MISMATCH", "Your cart changed since preview_order. Run preview_order again.");
-  }
-
-  const highValue = payload.totalAmount > HIGH_VALUE_THRESHOLD;
-  if ((highValue || confirmation.requiresHighValueConfirm) && args?.confirm_high_value !== true) {
-    return guardrailRejection(
-      "HIGH_VALUE_CONFIRMATION_REQUIRED",
-      `Orders above ₹${HIGH_VALUE_THRESHOLD.toLocaleString("en-IN")} require explicit second confirmation (confirm_high_value: true). Current total: ₹${payload.totalAmount.toLocaleString("en-IN")}.`
+    // Lock the confirmation row for this user only (cross-user IDOR -> INVALID_CONFIRMATION).
+    const confRes = await client.query(
+      `SELECT confirmation_id, user_id, cart_hash, total_amount,
+              requires_high_value_confirm, expires_at, used_at,
+              (expires_at <= NOW()) AS is_expired
+       FROM order_confirmations
+       WHERE confirmation_id = $1 AND user_id = $2
+       FOR UPDATE`,
+      [confirmationId, user.id]
     );
+    const conf = confRes.rows[0];
+    if (!conf) {
+      throw new GuardrailAbort(
+        "INVALID_CONFIRMATION",
+        "Confirmation id not found for your account. Run preview_order first."
+      );
+    }
+    if (conf.used_at) {
+      throw new GuardrailAbort("CONFIRMATION_ALREADY_USED", "This confirmation_id has already been used. Run preview_order again.");
+    }
+    if (conf.is_expired) {
+      throw new GuardrailAbort("INVALID_CONFIRMATION", "This confirmation_id has expired. Run preview_order again.");
+    }
+    const now = new Date();
+
+    // Lock the cart and re-check every guardrail inside the transaction.
+    const cartRes = await client.query(
+      "SELECT id, restaurant_id FROM carts WHERE user_id = $1 FOR UPDATE",
+      [user.id]
+    );
+    const cart = cartRes.rows[0];
+    if (!cart) {
+      throw new GuardrailAbort("EMPTY_CART", "Your cart is empty. Add items before ordering.");
+    }
+
+    const itemsRes = await client.query(
+      `SELECT ci.dish_id, ci.quantity, ci.unit_price,
+              d.id AS d_id, d.restaurant_id, d.name, d.veg_type, d.jain_friendly, d.spice_level,
+              d.allergens, d.price, d.prep_minutes, d.rating
+       FROM cart_items ci
+       JOIN dishes d ON d.id = ci.dish_id
+       WHERE ci.cart_id = $1
+       ORDER BY ci.updated_at DESC`,
+      [cart.id]
+    );
+    if (!itemsRes.rows.length) {
+      throw new GuardrailAbort("EMPTY_CART", "Your cart is empty. Add items before ordering.");
+    }
+
+    const items = itemsRes.rows.map((r) => {
+      const dish = rowToDish(r);
+      const dietCheck = checkDietCompliance(user.diet, dish);
+      if (!dietCheck.allowed) {
+        throw new GuardrailAbort("DIET_VIOLATION", `${dish.name}: ${dietCheck.reason}.`);
+      }
+      const allergenCheck = checkAllergenCompliance(user.allergens, dish);
+      if (!allergenCheck.allowed) {
+        throw new GuardrailAbort(
+          "ALLERGEN_VIOLATION",
+          `${dish.name}: ${allergenCheck.reason} (${allergenCheck.matched.join(", ")}).`
+        );
+      }
+      const quantity = Number(r.quantity);
+      const unitPrice = Number(r.unit_price);
+      return {
+        dishId: String(r.dish_id),
+        name: dish.name,
+        quantity,
+        unitPrice,
+        lineTotal: quantity * unitPrice,
+        prepMinutes: dish.prepMinutes,
+      };
+    });
+
+    const restaurantRes = await client.query(
+      "SELECT id, name, lat, lng, is_open FROM restaurants WHERE id = $1",
+      [cart.restaurant_id]
+    );
+    const restaurantRow = restaurantRes.rows[0];
+    if (!restaurantRow || !restaurantRow.is_open) {
+      throw new GuardrailAbort("RESTAURANT_CLOSED", "This restaurant is not accepting orders right now.");
+    }
+
+    const totalAmount = items.reduce((sum, i) => sum + i.lineTotal, 0);
+    const currentHash = computeCartHash(
+      cart.restaurant_id,
+      items.map((i) => ({ dishId: i.dishId, quantity: i.quantity }))
+    );
+    if (currentHash !== conf.cart_hash || totalAmount !== Number(conf.total_amount)) {
+      throw new GuardrailAbort(
+        "CART_MODIFIED_AFTER_PREVIEW",
+        "Your cart changed since preview_order. Run preview_order again."
+      );
+    }
+
+    const highValue = totalAmount > HIGH_VALUE_THRESHOLD;
+    if ((highValue || conf.requires_high_value_confirm) && args?.confirm_high_value !== true) {
+      throw new GuardrailAbort(
+        "HIGH_VALUE_CONFIRMATION_REQUIRED",
+        `Orders above ₹${HIGH_VALUE_THRESHOLD.toLocaleString("en-IN")} require explicit second confirmation (confirm_high_value: true). Current total: ₹${totalAmount.toLocaleString("en-IN")}.`
+      );
+    }
+
+    // Atomically consume the confirmation. Use DB clock for expires_at comparison
+    // (expires_at is stored as timestamp without timezone in UTC wall-clock terms).
+    const consumed = await client.query(
+      `UPDATE order_confirmations SET used_at = NOW()
+       WHERE confirmation_id = $1 AND user_id = $2
+         AND used_at IS NULL AND expires_at > NOW()
+       RETURNING confirmation_id`,
+      [confirmationId, user.id]
+    );
+    if (!consumed.rows.length) {
+      throw new GuardrailAbort("CONFIRMATION_ALREADY_USED", "This confirmation_id has already been used or expired.");
+    }
+
+    const itemsSnapshot = items.map((i) => ({
+      dishId: i.dishId,
+      name: i.name,
+      quantity: i.quantity,
+      unitPrice: i.unitPrice,
+      lineTotal: i.lineTotal,
+    }));
+    const maxPrep = Math.max(0, ...items.map((i) => i.prepMinutes));
+    const distance = Number(
+      calculateDistance(user.lat, user.lng, Number(restaurantRow.lat), Number(restaurantRow.lng)).toFixed(2)
+    );
+    const etaMinutes = calculateETA(distance, maxPrep);
+
+    const orderRes = await client.query(
+      `INSERT INTO orders
+         (user_id, restaurant_id, confirmation_id, items_snapshot, total_amount, eta_minutes, status)
+       VALUES ($1, $2, $3, $4::jsonb, $5, $6, 'PLACED')
+       RETURNING id, confirmation_id, restaurant_id, status, total_amount, eta_minutes, created_at`,
+      [user.id, cart.restaurant_id, confirmationId, JSON.stringify(itemsSnapshot), totalAmount, etaMinutes]
+    );
+    const orderRow = orderRes.rows[0];
+
+    await client.query("DELETE FROM cart_items WHERE cart_id = $1", [cart.id]);
+    await client.query(
+      "UPDATE carts SET restaurant_id = NULL, updated_at = $2 WHERE id = $1",
+      [cart.id, now]
+    );
+
+    await client.query("COMMIT");
+
+    return guardrailSuccess({
+      order: {
+        id: orderRow.id,
+        confirmationId: orderRow.confirmation_id,
+        restaurantId: orderRow.restaurant_id,
+        status: orderRow.status,
+        totalAmount: Number(orderRow.total_amount),
+        etaMinutes: Number(orderRow.eta_minutes),
+        createdAt: new Date(orderRow.created_at).toISOString(),
+        items: itemsSnapshot,
+      },
+      requiresHighValueConfirm: highValue,
+    });
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      // Ignore rollback failure; the connection is released below.
+    }
+    if (err instanceof GuardrailAbort) {
+      return guardrailRejection(err.code, err.message);
+    }
+    console.error("[place_order] transaction failed:", (err as Error)?.message);
+    return guardrailRejection("ORDER_COMMIT_FAILED", "Could not place the order. Please try again.");
+  } finally {
+    client.release();
   }
-
-  // Atomic single-use consumption prevents replay under concurrent calls.
-  const [consumed] = await db
-    .update(orderConfirmations)
-    .set({ usedAt: now })
-    .where(
-      and(
-        eq(orderConfirmations.confirmationId, confirmationId),
-        eq(orderConfirmations.userId, user.id),
-        isNull(orderConfirmations.usedAt),
-        gt(orderConfirmations.expiresAt, now)
-      )
-    )
-    .returning();
-  if (!consumed) {
-    return guardrailRejection("CONFIRMATION_USED", "This confirmation_id has already been used.");
-  }
-
-  const itemsSnapshot = payload.items.map((i) => ({
-    dishId: i.dishId,
-    name: i.name,
-    quantity: i.quantity,
-    unitPrice: i.unitPrice,
-    lineTotal: i.lineTotal,
-  }));
-  const maxPrep = Math.max(0, ...payload.items.map((i) => i.prepMinutes));
-  const distance = dishDistanceKm(user, restaurant);
-  const etaMinutes = calculateETA(distance, maxPrep);
-
-  const [order] = await db
-    .insert(orders)
-    .values({
-      userId: user.id,
-      restaurantId: restaurant.id,
-      confirmationId,
-      itemsSnapshot,
-      totalAmount: payload.totalAmount,
-      etaMinutes,
-      status: "PLACED",
-    })
-    .returning();
-
-  // Clear the cart after placing the order.
-  await db.delete(cartItems).where(eq(cartItems.cartId, payload.cart!.id));
-  await db.update(carts).set({ restaurantId: null, updatedAt: new Date() }).where(eq(carts.id, payload.cart!.id));
-
-  return guardrailSuccess({
-    order: {
-      id: order.id,
-      confirmationId: order.confirmationId,
-      restaurantId: order.restaurantId,
-      status: order.status,
-      totalAmount: order.totalAmount,
-      etaMinutes: order.etaMinutes,
-      createdAt: order.createdAt.toISOString(),
-      items: itemsSnapshot,
-    },
-    requiresHighValueConfirm: highValue,
-  });
 }
 
 export async function placeOrderTool(user: TGUser, args: any) {
@@ -657,12 +824,13 @@ export async function trackOrderTool(user: TGUser, args: any) {
     return guardrailRejection("FORBIDDEN", "You do not have access to this order.");
   }
 
+  const status = await effectiveOrderStatusForOrder(order);
   return guardrailSuccess({
     order: {
       id: order.id,
       confirmationId: order.confirmationId,
       restaurantId: order.restaurantId,
-      status: order.status,
+      status,
       totalAmount: order.totalAmount,
       etaMinutes: order.etaMinutes,
       createdAt: order.createdAt,
@@ -701,10 +869,11 @@ export async function cancelOrderTool(user: TGUser, args: any) {
   if (order.userId !== user.id) {
     return guardrailRejection("FORBIDDEN", "You do not have access to this order.");
   }
-  if (!CANCELLABLE_STATUSES.includes(order.status)) {
+  const currentStatus = await effectiveOrderStatusForOrder(order);
+  if (!CANCELLABLE_STATUSES.includes(currentStatus)) {
     return guardrailRejection(
-      "ORDER_NOT_CANCELLABLE",
-      `Order cannot be cancelled in status ${order.status}.`
+      "CANNOT_CANCEL_IN_PROGRESS",
+      `Order cannot be cancelled in status ${currentStatus}.`
     );
   }
 

@@ -47,9 +47,14 @@ export async function GET(
       };
 
       cleanup = subscribeToOrder(order, send);
+      // SSE comment ping every ~25s keeps idle connections alive without polluting data events.
       heartbeat = setInterval(() => {
-        send({ type: "heartbeat", at: new Date().toISOString() });
-      }, 15000);
+        try {
+          controller.enqueue(encoder.encode(": ping\n\n"));
+        } catch {
+          // Stream already closed.
+        }
+      }, 25_000);
 
       req.signal.addEventListener("abort", () => {
         if (heartbeat) clearInterval(heartbeat);

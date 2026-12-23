@@ -19,7 +19,8 @@ import {
 
 export const dynamic = "force-dynamic";
 
-const mcpHandler = createMcpHandler((server) => {
+const mcpHandler = createMcpHandler(
+  (server) => {
   /* ------------------------------------------------------------ */
   // search_restaurants
   /* ------------------------------------------------------------ */
@@ -31,7 +32,7 @@ const mcpHandler = createMcpHandler((server) => {
       inputSchema: z.object({
         query: z.string().optional().describe("Free-text search over name, cuisine, description"),
         cuisine: z.string().optional().describe("Cuisine filter (case-insensitive substring)"),
-        maxPrice: z.number().int().min(1).max(4).optional().describe("Max price band (1-4)"),
+        maxPrice: z.number().int().min(1).max(4).optional().describe("Max price band 1-4 (1=budget, 2=mid, 3=premium, 4=luxury); NOT rupees"),
         minRating: z.number().min(0).max(5).optional().describe("Minimum rating"),
         maxEtaMinutes: z.number().int().positive().optional().describe("Max estimated delivery minutes"),
         diet: z.enum(["veg", "jain", "eggetarian", "nonveg"]).optional().describe("Diet filter"),
@@ -186,7 +187,9 @@ const mcpHandler = createMcpHandler((server) => {
       return cancelOrderTool(user, args);
     }
   );
-});
+  },
+  { serverInfo: { name: "twiggy-genie", version: "1.0.0" } }
+);
 
 const handler = async (req: Request) => {
   // Bearer auth for the whole MCP endpoint.

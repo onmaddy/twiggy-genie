@@ -53,6 +53,8 @@ function compactSearchRestaurants(obj: any): unknown {
       rating: r.rating,
       eta_mins: r.etaMinutes,
       is_open: r.isOpen,
+      safe_dish_count: r.safeDishCount,
+      min_safe_dish_price: r.minSafeDishPrice,
       snippet: wrapMerchantText(r.description, SNIPPET_CHARS),
     })),
   };
@@ -84,12 +86,14 @@ function compactGetMenu(obj: any, ctx: CompactContext): unknown {
   const requestedDiet = ctx.args?.diet && ctx.args.diet !== "nonveg" ? ctx.args.diet : ctx.user.diet;
   const maxPrice = ctx.args?.max_price != null ? Number(ctx.args.max_price) : undefined;
   const spiceLevel = ctx.args?.spice_level != null ? Number(ctx.args.spice_level) : undefined;
+  const minSpiceLevel = ctx.args?.min_spice_level != null ? Number(ctx.args.min_spice_level) : undefined;
   const allergenSafety = ctx.allergenSafety !== false;
   const cap = Math.min(MAX_MENU_DISHES + 2, Math.max(1, Number(ctx.args?.max_items) || MAX_MENU_DISHES));
   const explicitMatches = explicitDishMatches(dishes, ctx);
 
   const eligible = dishes.filter((d) => {
     if (spiceLevel !== undefined && Number(d.spiceLevel) > spiceLevel) return false;
+    if (minSpiceLevel !== undefined && Number(d.spiceLevel) < minSpiceLevel) return false;
     if (maxPrice !== undefined && Number(d.price) > maxPrice) return false;
     const named = explicitMatches.has(String(d.id));
     if (requestedDiet && requestedDiet !== "nonveg" && !checkDietCompliance(requestedDiet, d).allowed) {
@@ -164,6 +168,7 @@ function compactCartLike(obj: any): unknown {
     itemCount: obj.itemCount,
     restaurant: obj.restaurant ? { id: obj.restaurant.id, name: wrapMerchantText(obj.restaurant.name), isOpen: obj.restaurant.isOpen } : null,
     etaMinutes: obj.etaMinutes,
+    deliveryAddress: obj.deliveryAddress,
     requiresHighValueConfirm: obj.requiresHighValueConfirm,
     ...(obj.confirmation_id ? { confirmation_id: obj.confirmation_id } : {}),
     ...(obj.expiresAt ? { expiresAt: obj.expiresAt } : {}),
@@ -197,7 +202,8 @@ export function formatToolResultForLlm(name: ToolName, resultObj: unknown, ctx: 
   }
 }
 
-/** One-line summary for tool results from earlier provider rounds/turns. */
+/** One-line summary for tool results from earlier provider rounds/turns.
+ *  Keeps exact dataset `id=name` mappings for restaurants and dishes. */
 export function summarizeToolResult(name: string, content: string): string {
   let obj: any;
   try {
@@ -207,10 +213,20 @@ export function summarizeToolResult(name: string, content: string): string {
   }
   if (obj?.error) return `${name}: ERROR ${obj.error}`;
   if (Array.isArray(obj?.restaurants)) {
-    return `${name}: ${obj.restaurants.length} restaurants (${obj.restaurants.map((r: any) => r.id).join(",")})`;
+    const pairs = obj.restaurants
+      .slice(0, 5)
+      .map((r: any) => `${r.id}=${String(r.name ?? "").replace(/<[^>]*>/g, "")}`)
+      .join("; ");
+    return `${name}: ${obj.restaurants.length} restaurants [${pairs}]`;
   }
   if (Array.isArray(obj?.dishes)) {
-    return `${name}: ${obj.dishes.length} safe dishes at ${obj.restaurant?.id ?? "menu"}`;
+    const pairs = obj.dishes
+      .slice(0, 4)
+      .map((d: any) => `${d.id}=${String(d.name ?? "").replace(/<[^>]*>/g, "")}`)
+      .join("; ");
+    const r = obj.restaurant;
+    const rPair = r ? `${r.id}=${String(r.name ?? "").replace(/<[^>]*>/g, "")}` : "menu";
+    return `${name}: ${obj.dishes.length} safe dishes at ${rPair} [${pairs}]`;
   }
   if (obj?.order) {
     return `${name}: order ${obj.order.id?.slice(0, 8)} status=${obj.order.status ?? "PLACED"}`;
@@ -219,23 +235,35 @@ export function summarizeToolResult(name: string, content: string): string {
     return `${name}: total=${obj.totalAmount} confirmation_id=${obj.confirmation_id.slice(0, 8)}…`;
   }
   if (obj && "totalAmount" in obj) {
-    return `${name}: ${obj.itemCount ?? 0} items total=${obj.totalAmount}`;
+    const pairs = Array.isArray(obj.items)
+      ? obj.items.map((i: any) => `${i.dishId}×${i.quantity}`).join(",")
+      : "";
+    return `${name}: ${obj.itemCount ?? 0} items total=${obj.totalAmount}${pairs ? ` [${pairs}]` : ""}`;
   }
   return `${name}: ok`;
 }
 
 /**
  * Compact older tool-result messages to 1-line summaries while keeping the
- * latest tool block intact for the current provider call. Trusted user/assistant
- * text is untouched; [CURRENT_CART_STATE] supplies live cart state each round.
+ * latest tool block intact and preserving exact `toolCallId=toolName` mappings
+ * for every compacted result. Trusted user/assistant text is untouched;
+ * [CURRENT_CART_STATE] supplies live cart state each round.
  */
 export function compactOlderToolResults(messages: ProviderMessage[]): ProviderMessage[] {
+  const idToName = new Map<string, string>();
+  for (const m of messages) {
+    if (m.role === "assistant") {
+      for (const c of m.toolCalls ?? []) idToName.set(c.id, c.name);
+    }
+  }
   const lastToolIdx = messages.reduce((acc, m, i) => (m.role === "tool" ? i : acc), -1);
   return messages.map((m, i) => {
     if (m.role !== "tool" || i === lastToolIdx || m.content.startsWith("[prior result] ")) return m;
+    const name = m.name || idToName.get(m.toolCallId) || "unknown";
     return {
       ...m,
-      content: `[prior result] ${summarizeToolResult(m.name, m.content)}`,
+      name,
+      content: `[prior result] ${m.toolCallId}=${name}: ${summarizeToolResult(name, m.content)}`,
     };
   });
 }
