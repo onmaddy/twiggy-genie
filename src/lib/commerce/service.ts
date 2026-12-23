@@ -521,6 +521,10 @@ export async function viewCartTool(user: TGUser, _args: any) {
     cart: { id: cart.id, restaurantId: cart.restaurantId, updatedAt: cart.updatedAt },
     items,
     totalAmount,
+    itemsBaseTotal: totalAmount,
+    grandTotal: totalAmount,
+    exceeds_default_budget: totalAmount > user.defaultBudget,
+    defaultBudget: user.defaultBudget,
     itemCount: items.reduce((sum, i) => sum + i.quantity, 0),
     restaurant: restaurant
       ? {

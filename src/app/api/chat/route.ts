@@ -147,11 +147,14 @@ export async function POST(req: Request) {
 
       // Walk the provider chain on 429, 404 model_not_found, or 5xx.
       let chainIndex = 0;
-      const streamWithFallback = async function* (messages: ProviderMessage[]): AsyncGenerator<ProviderEvent> {
+      const streamWithFallback = async function* (
+        messages: ProviderMessage[],
+        options?: { textOnly?: boolean }
+      ): AsyncGenerator<ProviderEvent> {
         while (chainIndex < chain.length) {
           const current = chain[chainIndex];
           try {
-            for await (const event of current.stream(messages)) yield event;
+            for await (const event of current.stream(messages, options)) yield event;
             return;
           } catch (err) {
             const next = chain[chainIndex + 1];
@@ -186,6 +189,8 @@ export async function POST(req: Request) {
 
         let previewCalledThisTurn = false;
         let correctionRetries = 0;
+        let emittedVisibleText = false;
+        const verifiedToolSummaries: string[] = [];
         const prevAssistantMsg =
           history.length >= 2 && history[history.length - 2].role === "assistant"
             ? history[history.length - 2].content
@@ -244,7 +249,14 @@ export async function POST(req: Request) {
               });
               break;
             }
-            if (roundText) send({ type: "text", text: roundText });
+            if (roundText) {
+              emittedVisibleText = true;
+              send({ type: "text", text: roundText });
+              break;
+            }
+            // Tool-only round with no visible text: if this was the last round,
+            // fall through to the bounded text-only synthesis turn below.
+            if (round < MAX_TOOL_ROUNDS - 1) continue;
             break;
           }
 
@@ -407,6 +419,30 @@ export async function POST(req: Request) {
             }
             send(trace);
             toolMessages.push({ role: "tool", toolCallId: call.id, name, content: resultText });
+            if (!trace.isError) {
+              const compact = (() => {
+                try {
+                  const obj = JSON.parse(resultText);
+                  if (obj?.error) return null;
+                  if (Array.isArray(obj?.safe_dishes)) {
+                    return `${name}: ${obj.safe_dishes.length} safe dishes at ${obj.restaurant?.id ?? "menu"}`;
+                  }
+                  if (Array.isArray(obj?.restaurants)) {
+                    return `${name}: ${obj.restaurants.length} restaurants`;
+                  }
+                  if (obj?.totalAmount != null) {
+                    return `${name}: total ₹${Number(obj.totalAmount).toLocaleString("en-IN")}`;
+                  }
+                  if (obj?.order) {
+                    return `${name}: order ${obj.order.id} status=${obj.order.status ?? "PLACED"}`;
+                  }
+                } catch {
+                  // Ignore non-JSON tool results.
+                }
+                return null;
+              })();
+              if (compact) verifiedToolSummaries.push(compact);
+            }
           }
 
           messages.push({
@@ -419,6 +455,49 @@ export async function POST(req: Request) {
             })),
           });
           messages.push(...toolMessages);
+        }
+
+        // Bounded final text-only synthesis when the tool-round cap was consumed
+        // without emitting any visible answer (never exit silently). Tools are
+        // omitted so this call cannot issue new mutations or duplicate text.
+        if (!emittedVisibleText) {
+          const synthesisMessages: ProviderMessage[] = [
+            { role: "system", content: await buildAgentSystemPrompt(user) },
+            ...history.map((m) => ({ role: m.role, content: m.content } as ProviderMessage)),
+            {
+              role: "user",
+              content:
+                "[SERVER_GUARDRAIL] The tool-round budget is exhausted. Write ONE concise, grounded final reply now using ONLY verified results from the tool calls already executed in this turn. " +
+                (verifiedToolSummaries.length
+                  ? `Verified tool facts: ${verifiedToolSummaries.slice(-6).join("; ")}. `
+                  : "") +
+                "Never invent dish names, prices, ETAs, or claim a cart/order mutation that did not succeed. If no safe option fits the user's stated constraints, say so plainly and suggest a realistic budget/cuisine/ETA adjustment without relaxing diet or allergens.",
+            },
+          ];
+          let synthesisText = "";
+          try {
+            for await (const event of streamWithFallback(compactOlderToolResults(synthesisMessages), {
+              textOnly: true,
+            })) {
+              if (event.type === "text") synthesisText += event.text;
+            }
+          } catch (err) {
+            console.warn("[agent-provider] final synthesis turn failed:", err instanceof Error ? err.message : "unknown");
+          }
+          if (synthesisText.trim() && !hasPhantomClaim(synthesisText, successes)) {
+            send({ type: "text", text: synthesisText });
+            emittedVisibleText = true;
+          }
+          if (!emittedVisibleText) {
+            const liveState = await buildAgentContext(user);
+            send({
+              type: "text",
+              text: `I checked the live menu but couldn't confirm a compliant option within your stated limits. Here is the current server state:
+
+${liveState}
+Please adjust your budget, spice, or ETA — I will never relax diet or allergen safety.`,
+            });
+          }
         }
 
         send({ type: "done" });

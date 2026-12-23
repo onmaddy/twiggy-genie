@@ -13,9 +13,21 @@ export type ProviderEvent =
   | { type: "text"; text: string }
   | { type: "tool_calls"; calls: AgentToolCall[] };
 
+export interface StreamOptions {
+  /** Omit tool definitions so the provider can only emit a final text answer. */
+  textOnly?: boolean;
+}
+
 export interface ChatProvider {
   readonly label: ProviderLabel;
-  stream(messages: ProviderMessage[]): AsyncGenerator<ProviderEvent>;
+  stream(messages: ProviderMessage[], options?: StreamOptions): AsyncGenerator<ProviderEvent>;
+}
+
+/** Safe tool-chaining for OpenAI-compatible chat completions. */
+function openAiToolParams(options?: StreamOptions): Record<string, unknown> {
+  return options?.textOnly
+    ? {}
+    : { tools: groqToolDefinitions(), tool_choice: "auto" };
 }
 
 /** Typed provider HTTP failure; retryable errors trigger the next provider in the chain. */
@@ -174,7 +186,7 @@ function openAiMessages(messages: ProviderMessage[]) {
  * text: delta.reasoning_content / delta.reasoning and <think> blocks never leak
  * into the chat bubble.
  */
-async function* parseOpenAiStream(res: Response): AsyncGenerator<ProviderEvent> {
+async function* parseOpenAiStream(res: Response, options?: StreamOptions): AsyncGenerator<ProviderEvent> {
   const partial = new Map<number, { id: string; name: string; args: string }>();
   let inThinkTag = false;
   let thinkCarry = "";
@@ -229,7 +241,7 @@ async function* parseOpenAiStream(res: Response): AsyncGenerator<ProviderEvent> 
       const text = visibleText(delta.content);
       if (text) { emittedAny = true; yield { type: "text", text }; }
     }
-    for (const tc of delta.tool_calls ?? []) {
+    for (const tc of options?.textOnly ? [] : delta.tool_calls ?? []) {
       const idx = Number(tc.index ?? 0);
       const cur = partial.get(idx) ?? { id: "", name: "", args: "" };
       if (tc.id) cur.id = tc.id;
@@ -282,8 +294,9 @@ class NvidiaProvider implements ChatProvider {
   readonly label = "nvidia" as const;
   constructor(private apiKey: string, private model: string) {}
 
-  async *stream(messages: ProviderMessage[]): AsyncGenerator<ProviderEvent> {
+  async *stream(messages: ProviderMessage[], options?: StreamOptions): AsyncGenerator<ProviderEvent> {
     const reasoning = nvidiaReasoningParams(this.model);
+    const toolParams = openAiToolParams(options);
     const url = "https://integrate.api.nvidia.com/v1/chat/completions";
     let res: Response;
 
@@ -300,8 +313,7 @@ class NvidiaProvider implements ChatProvider {
           body: JSON.stringify({
             model: this.model,
             messages: openAiMessages(messages),
-            tools: groqToolDefinitions(),
-            tool_choice: "auto",
+            ...toolParams,
             stream: true,
             temperature: 0.2,
             max_tokens: 2400,
@@ -333,8 +345,7 @@ class NvidiaProvider implements ChatProvider {
             body: JSON.stringify({
               model: this.model,
               messages: openAiMessages(messages),
-              tools: groqToolDefinitions(),
-              tool_choice: "auto",
+              ...toolParams,
               stream: true,
               temperature: 0.2,
               max_tokens: 2400,
@@ -347,7 +358,7 @@ class NvidiaProvider implements ChatProvider {
       }
     }
 
-    yield* parseOpenAiStream(res);
+    yield* parseOpenAiStream(res, options);
   }
 }
 
@@ -359,8 +370,9 @@ class GroqProvider implements ChatProvider {
   readonly label = "groq" as const;
   constructor(private apiKey: string, private model: string) {}
 
-  async *stream(messages: ProviderMessage[]): AsyncGenerator<ProviderEvent> {
+  async *stream(messages: ProviderMessage[], options?: StreamOptions): AsyncGenerator<ProviderEvent> {
     const url = "https://api.groq.com/openai/v1/chat/completions";
+    const toolParams = openAiToolParams(options);
     const headers = {
       authorization: `Bearer ${this.apiKey}`,
       "content-type": "application/json",
@@ -372,8 +384,7 @@ class GroqProvider implements ChatProvider {
       JSON.stringify({
         model: this.model,
         messages: openAiMessages(messages),
-        tools: groqToolDefinitions(),
-        tool_choice: "auto",
+        ...toolParams,
         stream: true,
         temperature: 0.2,
         max_completion_tokens: maxTokens,
@@ -407,7 +418,7 @@ class GroqProvider implements ChatProvider {
 
     try {
       const res = await streamOnce(2400);
-      yield* parseOpenAiStream(res);
+      yield* parseOpenAiStream(res, options);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/empty_model_completion(?::length)?/i.test(msg)) {
@@ -415,7 +426,7 @@ class GroqProvider implements ChatProvider {
           `[agent-provider] ${this.label} empty completion (${msg}); retrying once with max_completion_tokens=3200`
         );
         const retry = await streamOnce(3200);
-        yield* parseOpenAiStream(retry);
+        yield* parseOpenAiStream(retry, options);
         return;
       }
       throw err;
@@ -459,7 +470,7 @@ class GeminiProvider implements ChatProvider {
   readonly label = "gemini" as const;
   constructor(private apiKey: string, private model: string) {}
 
-  async *stream(messages: ProviderMessage[]): AsyncGenerator<ProviderEvent> {
+  async *stream(messages: ProviderMessage[], options?: StreamOptions): AsyncGenerator<ProviderEvent> {
     const { system, contents } = geminiContents(messages);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:streamGenerateContent?alt=sse`;
     const res = await fetchWithProviderRetry(
@@ -473,7 +484,7 @@ class GeminiProvider implements ChatProvider {
         body: JSON.stringify({
           contents,
           systemInstruction: { parts: [{ text: system }] },
-          tools: geminiToolDefinitions(),
+          ...(options?.textOnly ? {} : { tools: geminiToolDefinitions() }),
           generationConfig: { temperature: 0.2, maxOutputTokens: 1200 },
         }),
       }),
