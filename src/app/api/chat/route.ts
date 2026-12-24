@@ -386,7 +386,7 @@ export async function POST(req: Request) {
             if (name === "add_to_cart") {
               const requestedDishId =
                 typeof rawArgs.dishId === "string" ? rawArgs.dishId.trim() : "";
-              const escapedId = requestedDishId.replace(/[.*+?^${}()|[\]\\]/g, "\\            // Per-turn memoization for duplicate get_menu / search_restaurants calls.");
+              const escapedId = requestedDishId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
               const idBoundary = requestedDishId ? new RegExp(`\\b${escapedId}\\b`) : null;
               const inTrustedContext =
                 idBoundary !== null &&

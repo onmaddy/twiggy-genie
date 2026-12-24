@@ -57,8 +57,8 @@ export function isRateLimitError(err: unknown): boolean {
   );
 }
 
-const MAX_BACKOFF_MS = 8_000;
-const MAX_TOTAL_429_WAIT_MS = 10_000; // Bounded so fallback happens promptly
+const MAX_BACKOFF_MS = 10_000;
+const MAX_TOTAL_429_WAIT_MS = 12_000; // Bounded so fallback happens promptly
 const MAX_429_RETRIES = 1;
 const MAX_5XX_RETRIES = 1;
 const DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";

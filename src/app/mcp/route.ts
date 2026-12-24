@@ -18,6 +18,7 @@ import {
 } from "@/lib/commerce/service";
 
 export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 
 const mcpHandler = createMcpHandler(
   (server) => {
