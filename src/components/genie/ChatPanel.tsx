@@ -1,11 +1,22 @@
 "use client";
 
 import * as React from "react";
-import { Mic, MicOff, Send, Sparkles, Volume2, VolumeX } from "lucide-react";
+import { Mic, MicOff, RotateCcw, Send, Sparkles, Square, Volume2, VolumeX } from "lucide-react";
 import { Button, Card, Input } from "@/components/ui/primitives";
 import { ToolTracePill } from "./ToolTrace";
 import { OrderTracker } from "./OrderTracker";
 import type { ChatMessage, ChatToolTrace } from "@/lib/client-types";
+
+const TOOL_PHASES: Record<string, string> = {
+  search_restaurants: "Searching restaurants…",
+  get_menu: "Reading the menu…",
+  view_cart: "Checking your cart…",
+  add_to_cart: "Updating your cart…",
+  preview_order: "Preparing your preview…",
+  place_order: "Placing your order…",
+  track_order: "Tracking your order…",
+  cancel_order: "Cancelling your order…",
+};
 
 /** Safe lightweight Markdown: **bold**, `code`, and bullet lists — React elements only. */
 function renderInline(text: string): React.ReactNode[] {
@@ -89,17 +100,114 @@ export function ChatPanel({
   onToolComplete: (trace: ChatToolTrace) => void;
 }) {
   const [draft, setDraft] = React.useState("");
-  const [error, setError] = React.useState<string | null>(null);
   const [listening, setListening] = React.useState(false);
   const [speakReplies, setSpeakReplies] = React.useState(false);
   const [speechSupported, setSpeechSupported] = React.useState(false);
   const [ttsSupported, setTtsSupported] = React.useState(false);
+  const [phase, setPhase] = React.useState<string | null>(null);
+
   const recognitionRef = React.useRef<any>(null);
   const bottomRef = React.useRef<HTMLDivElement | null>(null);
+  const nearBottomRef = React.useRef(true);
+  const messagesRef = React.useRef(messages);
+  const inFlightRef = React.useRef(false);
+  const abortRef = React.useRef<AbortController | null>(null);
+  const mountedRef = React.useRef(true);
+  const textBufferRef = React.useRef("");
+  const rafRef = React.useRef<number | null>(null);
+  const rafUsesTimeoutRef = React.useRef(false);
+  const activeAssistantIdRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages, streaming]);
+    messagesRef.current = messages;
+  }, [messages]);
+
+  const applyMessages = React.useCallback(
+    (updater: (prev: ChatMessage[]) => ChatMessage[]) => {
+      setMessages((prev) => {
+        const next = updater(prev);
+        messagesRef.current = next;
+        return next;
+      });
+    },
+    [setMessages]
+  );
+
+  function cancelScheduledFlush() {
+    if (rafRef.current != null) {
+      if (rafUsesTimeoutRef.current) window.clearTimeout(rafRef.current);
+      else window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+  }
+
+  function flushBufferedText(assistantId: string) {
+    cancelScheduledFlush();
+    const pending = textBufferRef.current;
+    textBufferRef.current = "";
+    if (!pending || !mountedRef.current) return;
+    applyMessages((prev) =>
+      prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + pending } : m))
+    );
+  }
+
+  function scheduleBufferedText(assistantId: string, chunk: string) {
+    if (!chunk) return;
+    activeAssistantIdRef.current = assistantId;
+    textBufferRef.current += chunk;
+    if (rafRef.current != null) return;
+    const flush = () => {
+      rafRef.current = null;
+      const pending = textBufferRef.current;
+      textBufferRef.current = "";
+      const targetId = activeAssistantIdRef.current;
+      if (!pending || !targetId || !mountedRef.current) return;
+      applyMessages((prev) =>
+        prev.map((m) => (m.id === targetId ? { ...m, content: m.content + pending } : m))
+      );
+    };
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      rafUsesTimeoutRef.current = false;
+      rafRef.current = window.requestAnimationFrame(flush);
+    } else {
+      rafUsesTimeoutRef.current = true;
+      rafRef.current = window.setTimeout(flush, 16);
+    }
+  }
+
+  function toRequestHistory(list: ChatMessage[]) {
+    return list
+      .filter((m) => {
+        if (m.role === "user") return m.content.trim().length > 0;
+        if (!m.content.trim()) return false;
+        return m.status === undefined || m.status === "done";
+      })
+      .map((m) => ({ role: m.role, content: m.content }));
+  }
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      cancelScheduledFlush();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  React.useEffect(() => {
+    if (!nearBottomRef.current) return;
+    const bottom = bottomRef.current;
+    if (!bottom) return;
+    const reduce =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    bottom.scrollIntoView({
+      behavior: streaming || reduce ? "auto" : "smooth",
+      block: "end",
+    });
+  }, [messages, streaming, phase]);
 
   React.useEffect(() => {
     const w = window as any;
@@ -107,37 +215,84 @@ export function ChatPanel({
     setSpeechSupported(!!SR);
     setTtsSupported(typeof window !== "undefined" && "speechSynthesis" in window);
     return () => {
-      try { recognitionRef.current?.stop?.(); } catch {}
+      try {
+        recognitionRef.current?.stop?.();
+      } catch {}
     };
   }, []);
 
-  async function send(text: string) {
-    const trimmed = text.trim();
-    if (!trimmed || streaming) return;
-    setError(null);
-    setDraft("");
-
-    const userMsg: ChatMessage = { id: crypto.randomUUID(), role: "user", content: trimmed };
-    const assistantId = crypto.randomUUID();
-    const assistantMsg: ChatMessage = { id: assistantId, role: "assistant", content: "", traces: [] };
-    const next = [...messages, userMsg, assistantMsg];
-    setMessages(next);
+  async function runTurn(
+    requestMessages: Array<{ role: "user" | "assistant"; content: string }>,
+    assistantId: string
+  ) {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setStreaming(true);
+    setPhase("Thinking…");
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let sawDone = false;
+    let streamError: string | null = null;
+    let sawText = false;
+
+    const patchAssistant = (patch: Partial<ChatMessage>) => {
+      if (!mountedRef.current) return;
+      applyMessages((prev) =>
+        prev.map((m) => (m.id === assistantId ? { ...m, ...patch } : m))
+      );
+    };
+
+    const applyEvent = (event: any) => {
+      if (!event || typeof event !== "object") return;
+      if (event.type === "text" && typeof event.text === "string" && event.text) {
+        if (!sawText) {
+          sawText = true;
+          setPhase("Writing reply…");
+        }
+        scheduleBufferedText(assistantId, event.text);
+      } else if (event.type === "tool_trace") {
+        const trace = event as ChatToolTrace;
+        applyMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId ? { ...m, traces: [...(m.traces ?? []), trace] } : m
+          )
+        );
+        onToolComplete(trace);
+        const nextPhase = trace.errorCode
+          ? "Reviewing guardrail…"
+          : TOOL_PHASES[trace.name] ?? "Working…";
+        setPhase(nextPhase);
+      } else if (event.type === "meta") {
+        if (event.fallbackTo || event.fallbackFrom) setPhase("Switching provider…");
+      } else if (event.type === "error") {
+        streamError =
+          typeof event.message === "string" && event.message ? event.message : "Agent error.";
+        setPhase("Error");
+      } else if (event.type === "done") {
+        sawDone = true;
+      }
+    };
 
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          messages: next
-            .filter((m) => m.content.trim())
-            .map((m) => ({ role: m.role, content: m.content })),
-        }),
+        body: JSON.stringify({ messages: requestMessages }),
+        signal: controller.signal,
       });
 
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        setError(data.message || "Chat is unavailable.");
+        const data = await res.json().catch(() => ({} as any));
+        if (controller.signal.aborted) {
+          flushBufferedText(assistantId);
+          patchAssistant({ status: "stopped" });
+          return;
+        }
+        flushBufferedText(assistantId);
+        patchAssistant({
+          status: "error",
+          error: data.message || "Chat is unavailable.",
+        });
         return;
       }
 
@@ -145,48 +300,166 @@ export function ChatPanel({
       if (!reader) throw new Error("No stream returned.");
       const decoder = new TextDecoder();
       let buffer = "";
+      let stopReading = false;
 
-      const applyEvent = (event: any) => {
-        if (event.type === "text" && typeof event.text === "string") {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + event.text } : m))
-          );
-        } else if (event.type === "tool_trace") {
-          const trace = event as ChatToolTrace;
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantId ? { ...m, traces: [...(m.traces ?? []), trace] } : m
-            )
-          );
-          onToolComplete(trace);
-        } else if (event.type === "error") {
-          setError(event.message || "Agent error.");
+      const processFrame = (frame: string) => {
+        const dataLines: string[] = [];
+        for (const rawLine of frame.split(/\r\n|\n|\r/)) {
+          if (!rawLine || rawLine.startsWith(":")) continue;
+          if (rawLine.startsWith("data:")) dataLines.push(rawLine.slice(5).trimStart());
+        }
+        if (!dataLines.length) return;
+        const payload = dataLines.join("\n").trim();
+        if (!payload || payload === "[DONE]") return;
+        try {
+          const parsed = JSON.parse(payload);
+          applyEvent(parsed);
+          if (parsed?.type === "done") stopReading = true;
+        } catch {
+          // Ignore malformed fragment.
         }
       };
 
-      while (true) {
+      const drainFrames = (final: boolean) => {
+        while (true) {
+          const match = buffer.match(/\r\n\r\n|\n\n|\r\r/);
+          if (!match || match.index === undefined) break;
+          const frame = buffer.slice(0, match.index);
+          buffer = buffer.slice(match.index + match[0].length);
+          processFrame(frame);
+        }
+        if (final && buffer.trim()) {
+          const tail = buffer;
+          buffer = "";
+          processFrame(tail);
+        }
+      };
+
+      while (!stopReading) {
         const { done, value } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let idx: number;
-        while ((idx = buffer.indexOf("\n\n")) !== -1) {
-          const block = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 2);
-          for (const line of block.split("\n")) {
-            if (!line.startsWith("data: ")) continue;
-            try {
-              applyEvent(JSON.parse(line.slice(6)));
-            } catch {
-              // Ignore malformed fragment.
-            }
-          }
+        if (value) {
+          buffer += decoder.decode(value, { stream: true });
+          drainFrames(false);
         }
       }
-    } catch {
-      setError("Connection to Genie was interrupted.");
+      if (!stopReading) {
+        // Flush any trailing multi-byte UTF-8 sequence and final unterminated frame.
+        buffer += decoder.decode();
+        drainFrames(true);
+      } else {
+        void reader.cancel().catch(() => {});
+      }
+
+      flushBufferedText(assistantId);
+      if (controller.signal.aborted) {
+        patchAssistant({ status: "stopped" });
+        return;
+      }
+      if (streamError) {
+        patchAssistant({ status: "error", error: streamError });
+        return;
+      }
+      if (!sawDone) {
+        patchAssistant({
+          status: "interrupted",
+          error: "Connection to Genie was interrupted.",
+        });
+        return;
+      }
+      patchAssistant({ status: "done", error: undefined });
+    } catch (err) {
+      flushBufferedText(assistantId);
+      if (controller.signal.aborted) {
+        patchAssistant({ status: "stopped" });
+        return;
+      }
+      const message =
+        err instanceof Error && err.message === "No stream returned."
+          ? "No stream returned."
+          : "Connection to Genie was interrupted.";
+      patchAssistant({ status: "interrupted", error: message });
     } finally {
-      setStreaming(false);
+      flushBufferedText(assistantId);
+      if (abortRef.current === controller) abortRef.current = null;
+      activeAssistantIdRef.current = null;
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setStreaming(false);
+        setPhase(null);
+      }
     }
+  }
+
+  function send(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed || inFlightRef.current) return;
+    const base = messagesRef.current;
+    const userMsg: ChatMessage = { id: crypto.randomUUID(), role: "user", content: trimmed };
+    const assistantId = crypto.randomUUID();
+    const assistantMsg: ChatMessage = {
+      id: assistantId,
+      role: "assistant",
+      content: "",
+      traces: [],
+      status: "streaming",
+    };
+    const requestMessages = toRequestHistory([...base, userMsg]);
+    setDraft("");
+    nearBottomRef.current = true;
+    const next = [...base, userMsg, assistantMsg];
+    messagesRef.current = next;
+    setMessages(next);
+    void runTurn(requestMessages, assistantId);
+  }
+
+  function stopStreaming() {
+    if (!inFlightRef.current) return;
+    abortRef.current?.abort();
+    setPhase("Stopping…");
+  }
+
+  function retryLast() {
+    if (inFlightRef.current) return;
+    const list = messagesRef.current;
+    let assistantIdx = -1;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].role === "assistant") {
+        assistantIdx = i;
+        break;
+      }
+    }
+    if (assistantIdx < 0) return;
+    const failed = list[assistantIdx];
+    if (!failed.status || failed.status === "done" || failed.status === "streaming") return;
+    let userIdx = -1;
+    for (let i = assistantIdx - 1; i >= 0; i--) {
+      if (list[i].role === "user") {
+        userIdx = i;
+        break;
+      }
+    }
+    if (userIdx < 0) return;
+    const requestMessages = toRequestHistory(list.slice(0, userIdx + 1));
+    if (!requestMessages.length) return;
+    const assistantId = crypto.randomUUID();
+    const assistantMsg: ChatMessage = {
+      id: assistantId,
+      role: "assistant",
+      content: "",
+      traces: [],
+      status: "streaming",
+    };
+    const next = [...list.slice(0, assistantIdx), assistantMsg];
+    messagesRef.current = next;
+    setMessages(next);
+    nearBottomRef.current = true;
+    void runTurn(requestMessages, assistantId);
+  }
+
+  function handleScroll(e: React.UIEvent<HTMLDivElement>) {
+    const el = e.currentTarget;
+    nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
   }
 
   function toggleMic() {
@@ -194,7 +467,9 @@ export function ChatPanel({
     const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (!SR) return;
     if (listening) {
-      try { recognitionRef.current?.stop?.(); } catch {}
+      try {
+        recognitionRef.current?.stop?.();
+      } catch {}
       setListening(false);
       return;
     }
@@ -212,12 +487,24 @@ export function ChatPanel({
     };
     rec.onerror = () => setListening(false);
     rec.onend = () => setListening(false);
-    try { rec.start(); setListening(true); } catch { setListening(false); }
+    try {
+      rec.start();
+      setListening(true);
+    } catch {
+      setListening(false);
+    }
   }
 
   React.useEffect(() => {
     if (!speakReplies || !ttsSupported || streaming) return;
-    const last = [...messages].reverse().find((m) => m.role === "assistant" && m.content.trim());
+    const last = [...messages]
+      .reverse()
+      .find(
+        (m) =>
+          m.role === "assistant" &&
+          m.content.trim() &&
+          (m.status === undefined || m.status === "done")
+      );
     if (!last) return;
     // speak only the latest completed assistant message
     const id = last.id;
@@ -245,16 +532,22 @@ export function ChatPanel({
   }
 
   return (
-    <Card className="flex h-full min-h-[520px] flex-col overflow-hidden">
+    <Card className="flex h-full min-h-[520px] flex-col overflow-hidden" aria-busy={streaming}>
       <div className="flex items-center gap-2 border-b border-[var(--color-border-subtle)] px-5 py-3">
         <Sparkles size={16} className="text-[var(--color-brand-primary)]" />
         <span className="font-display text-sm font-semibold text-[var(--color-text-primary)]">Genie</span>
-        <span className="ml-auto text-xs text-[var(--color-text-muted)]">
-          {streaming ? "Working…" : "Diet & allergen guarded"}
+        <span
+          className="ml-auto text-xs text-[var(--color-text-muted)]"
+          aria-live="polite"
+        >
+          {streaming ? phase ?? "Working…" : "Diet & allergen guarded"}
         </span>
       </div>
 
-      <div className="flex-1 space-y-5 overflow-y-auto px-5 py-5">
+      <div
+        className="flex-1 space-y-5 overflow-y-auto px-5 py-5"
+        onScroll={handleScroll}
+      >
         {messages.length === 0 ? (
           <div className="mx-auto max-w-[640px] pt-8">
             <h2 className="font-display text-2xl font-semibold text-[var(--color-text-primary)]">
@@ -265,55 +558,105 @@ export function ChatPanel({
             </p>
             <div className="mt-5 flex flex-wrap gap-2">
               {["Spicy veg under ₹400", "Light Jain lunch", "Order my usual", "Is weather ke liye kuch suggest karo"].map((s) => (
-                <Button key={s} variant="outline" size="sm" onClick={() => send(s)} disabled={streaming}>
+                <Button
+                  key={s}
+                  variant="outline"
+                  size="sm"
+                  onClick={() => send(s)}
+                  disabled={streaming}
+                >
                   {s}
                 </Button>
               ))}
             </div>
           </div>
         ) : (
-          messages.map((m) => (
-            <div key={m.id} className={m.role === "user" ? "flex justify-end" : "flex justify-start"}>
-              <div className={m.role === "user" ? "max-w-[85%]" : "w-full max-w-[640px]"}>
-                {m.content && (
-                  <div
-                    className={`rounded-[var(--radius-card)] px-4 py-3 text-sm leading-relaxed ${
-                      m.role === "user"
-                        ? "bg-[var(--color-bg-accent-tint)] text-[var(--color-text-primary)]"
-                        : "border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-primary)]"
-                    }`}
-                  >
-                    {m.role === "assistant" ? (
-                      renderMarkdown(m.content)
-                    ) : (
-                      <span className="whitespace-pre-wrap">{m.content}</span>
-                    )}
-                  </div>
-                )}
-                {m.traces && m.traces.length > 0 && (
-                  <div className="mt-2 space-y-1.5">
-                    {m.traces.map((t, i) => (
-                      <ToolTracePill key={`${m.id}-${i}`} trace={t} />
-                    ))}
-                  </div>
-                )}
-                {m.role === "assistant" && placedOrderIdForMessage(m) && (
-                  <div className="mt-3">
-                    <OrderTracker orderId={placedOrderIdForMessage(m)!} />
-                  </div>
-                )}
+          messages.map((m, idx) => {
+            const isLast = idx === messages.length - 1;
+            const showStatus =
+              m.role === "assistant" &&
+              m.status !== undefined &&
+              m.status !== "streaming" &&
+              m.status !== "done";
+            const statusTone =
+              m.status === "error"
+                ? "border-[var(--color-guardrail-border)] bg-[var(--color-guardrail-bg)] text-[var(--color-guardrail-text)]"
+                : m.status === "interrupted"
+                ? "border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] text-[var(--color-warn-text)]"
+                : "border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] text-[var(--color-text-secondary)]";
+            return (
+              <div key={m.id} className={m.role === "user" ? "flex justify-end" : "flex justify-start"}>
+                <div className={m.role === "user" ? "max-w-[85%]" : "w-full max-w-[640px]"}>
+                  {m.role === "user" ? (
+                    m.content && (
+                      <div className="rounded-[var(--radius-card)] bg-[var(--color-bg-accent-tint)] px-4 py-3 text-sm leading-relaxed text-[var(--color-text-primary)]">
+                        <span className="whitespace-pre-wrap">{m.content}</span>
+                      </div>
+                    )
+                  ) : (
+                    (m.content || m.status === "streaming") && (
+                      <div className="rounded-[var(--radius-card)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3 text-sm leading-relaxed text-[var(--color-text-primary)]">
+                        {m.content ? (
+                          renderMarkdown(m.content)
+                        ) : (
+                          <span className="text-[var(--color-text-muted)]">
+                            {phase ?? "Thinking…"}
+                          </span>
+                        )}
+                        {m.status === "streaming" && (
+                          <span
+                            aria-hidden="true"
+                            className="ml-0.5 inline-block h-4 w-1.5 translate-y-0.5 rounded-[1px] bg-[var(--color-brand-primary)] animate-pulse motion-reduce:animate-none"
+                          />
+                        )}
+                      </div>
+                    )
+                  )}
+                  {m.traces && m.traces.length > 0 && (
+                    <div className="mt-2 space-y-1.5">
+                      {m.traces.map((t, i) => (
+                        <ToolTracePill key={`${m.id}-${i}`} trace={t} />
+                      ))}
+                    </div>
+                  )}
+                  {showStatus && (
+                    <div
+                      role={m.status === "error" ? "alert" : "status"}
+                      className={`mt-2 flex flex-wrap items-center gap-2 rounded-[var(--radius-button)] border px-3 py-2 text-xs ${statusTone}`}
+                    >
+                      <span>
+                        {m.status === "stopped"
+                          ? "Stopped."
+                          : m.error || "Connection to Genie was interrupted."}
+                      </span>
+                      {isLast && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="ml-auto"
+                          onClick={retryLast}
+                          disabled={streaming}
+                          aria-label="Retry last message"
+                        >
+                          <RotateCcw size={13} />
+                          Retry
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  {m.role === "assistant" && placedOrderIdForMessage(m) && (
+                    <div className="mt-3">
+                      <OrderTracker orderId={placedOrderIdForMessage(m)!} />
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          ))
+            );
+          })
         )}
         <div ref={bottomRef} />
       </div>
-
-      {error && (
-        <p className="mx-5 mb-2 rounded-[var(--radius-button)] border border-[var(--color-guardrail-border)] bg-[var(--color-guardrail-bg)] px-3 py-2 text-xs text-[var(--color-guardrail-text)]">
-          {error}
-        </p>
-      )}
 
       <form
         onSubmit={(e) => {
@@ -323,26 +666,57 @@ export function ChatPanel({
         className="flex items-center gap-2 border-t border-[var(--color-border-subtle)] px-4 py-3"
       >
         {speechSupported && (
-          <Button type="button" variant="outline" size="sm" onClick={toggleMic} aria-label={listening ? "Stop voice input" : "Start voice input"} disabled={streaming}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={toggleMic}
+            aria-label={listening ? "Stop voice input" : "Start voice input"}
+            disabled={streaming}
+          >
             {listening ? <MicOff size={16} /> : <Mic size={16} />}
           </Button>
         )}
         {ttsSupported && (
-          <Button type="button" variant={speakReplies ? "secondary" : "outline"} size="sm" onClick={() => setSpeakReplies(v => !v)} aria-label={speakReplies ? "Mute spoken replies" : "Speak replies"} title={speakReplies ? "Mute replies" : "Speak replies"}>
+          <Button
+            type="button"
+            variant={speakReplies ? "secondary" : "outline"}
+            size="sm"
+            onClick={() => setSpeakReplies((v) => !v)}
+            aria-label={speakReplies ? "Mute spoken replies" : "Speak replies"}
+            title={speakReplies ? "Mute replies" : "Speak replies"}
+          >
             {speakReplies ? <Volume2 size={16} /> : <VolumeX size={16} />}
           </Button>
         )}
         <Input
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          placeholder={listening ? "Listening…" : "Ask Genie to find dishes, edit your cart, or preview an order… (Hinglish ok)"}
+          placeholder={
+            listening
+              ? "Listening…"
+              : "Ask Genie to find dishes, edit your cart, or preview an order… (Hinglish ok)"
+          }
           aria-label="Message Genie"
           disabled={streaming}
         />
-        <Button type="submit" disabled={streaming || !draft.trim()} aria-label="Send message">
-          <Send size={16} />
-          <span className="hidden sm:inline">Send</span>
-        </Button>
+        {streaming ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={stopStreaming}
+            aria-label="Stop generating"
+          >
+            <Square size={14} />
+            <span className="hidden sm:inline">Stop</span>
+          </Button>
+        ) : (
+          <Button type="submit" disabled={!draft.trim()} aria-label="Send message">
+            <Send size={16} />
+            <span className="hidden sm:inline">Send</span>
+          </Button>
+        )}
       </form>
     </Card>
   );

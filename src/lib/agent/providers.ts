@@ -16,6 +16,10 @@ export type ProviderEvent =
 export interface StreamOptions {
   /** Omit tool definitions so the provider can only emit a final text answer. */
   textOnly?: boolean;
+  /** Abort upstream fetch/stream when the client disconnects or clicks Stop. */
+  signal?: AbortSignal;
+  /** True when another configured provider can take over on retryable errors. */
+  fallbackAvailable?: boolean;
 }
 
 export interface ChatProvider {
@@ -61,10 +65,71 @@ const MAX_BACKOFF_MS = 10_000;
 const MAX_TOTAL_429_WAIT_MS = 12_000; // Bounded so fallback happens promptly
 const MAX_429_RETRIES = 1;
 const MAX_5XX_RETRIES = 1;
+const FAST_FAILOVER_RETRY_AFTER_MS = 2_500;
+const TTFT_TIMEOUT_MS = 15_000;
 const DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+
+type RetryPolicy = {
+  fallbackAvailable?: boolean;
+  signal?: AbortSignal;
+};
+
+function abortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
 
 function sleep(ms: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+type ProviderGuard = {
+  controller: AbortController;
+  clearTtft: () => void;
+  armTtft: () => void;
+  cleanup: () => void;
+  isTimedOut: () => boolean;
+  isExternalAborted: () => boolean;
+};
+
+/** Links client-abort signal with a bounded 15s time-to-first-byte timeout. */
+function createProviderGuard(external?: AbortSignal): ProviderGuard {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const onAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener("abort", onAbort, { once: true });
+  }
+  const clearTtft = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const armTtft = () => {
+    clearTtft();
+    if (controller.signal.aborted) return;
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, TTFT_TIMEOUT_MS);
+  };
+  armTtft();
+  const cleanup = () => {
+    clearTtft();
+    external?.removeEventListener("abort", onAbort);
+  };
+  return {
+    controller,
+    clearTtft,
+    armTtft,
+    cleanup,
+    isTimedOut: () => timedOut,
+    isExternalAborted: () => Boolean(external?.aborted),
+  };
 }
 
 /** Parse Retry-After header or Groq/NVIDIA "Please try again in Xs" body message. */
@@ -87,28 +152,36 @@ export function parseRetryAfterMs(res: Response, body: string): number {
   return 2_000;
 }
 
-/** Fetch with bounded 429 retry; classifies 429 / 404 model_not_found / 5xx for chain fallback. */
+/** Fetch with bounded retry; classifies 429 / 404 model_not_found / 5xx for chain fallback. */
 async function fetchWithProviderRetry(
   url: string,
   buildInit: () => RequestInit,
-  label: ProviderLabel
+  label: ProviderLabel,
+  policy?: RetryPolicy
 ): Promise<Response> {
   let waitedMs = 0;
   let retries429 = 0;
   let retries5xx = 0;
+  const evalRetry = process.env.PROVIDER_EVAL_RETRY?.trim() === "1";
   while (true) {
+    if (policy?.signal?.aborted) throw abortError();
     const res = await fetch(url, buildInit());
     if (res.ok) return res;
 
     const detail = (await res.text()).slice(0, 800);
     if (res.status === 429) {
       const delay = parseRetryAfterMs(res, detail);
+      // With a configured backup provider, long Retry-After waits should fail over fast.
+      if (policy?.fallbackAvailable && !evalRetry && delay > FAST_FAILOVER_RETRY_AFTER_MS) {
+        throw new ProviderHttpError(label, 429, true, "rate_limit", detail);
+      }
       if (retries429 >= MAX_429_RETRIES || waitedMs + delay > MAX_TOTAL_429_WAIT_MS) {
         throw new ProviderHttpError(label, 429, true, "rate_limit", detail);
       }
       retries429++;
       console.warn(`[agent-provider] ${label} HTTP 429; retrying in ${(delay / 1000).toFixed(1)}s`);
       await sleep(delay);
+      if (policy?.signal?.aborted) throw abortError();
       waitedMs += delay;
       continue;
     }
@@ -117,10 +190,11 @@ async function fetchWithProviderRetry(
     }
     if (res.status >= 500) {
       if ((res.status === 502 || res.status === 503 || res.status === 504) && retries5xx < MAX_5XX_RETRIES) {
-        const delay = 1500 + Math.floor(Math.random() * 500);
+        const delay = 400 + Math.floor(Math.random() * 300);
         retries5xx++;
-        console.warn(`[agent-provider] ${label} HTTP ${res.status}; transient retry in ${(delay / 1000).toFixed(2)}s`);
+        console.warn(`[agent-provider] ${label} HTTP ${res.status}; transient retry in ${delay}ms`);
         await sleep(delay);
+        if (policy?.signal?.aborted) throw abortError();
         waitedMs += delay;
         continue;
       }
@@ -130,7 +204,10 @@ async function fetchWithProviderRetry(
   }
 }
 
-async function* parseSse(res: Response): AsyncGenerator<Record<string, unknown>> {
+async function* parseSse(
+  res: Response,
+  onFirstChunk?: () => void
+): AsyncGenerator<Record<string, unknown>> {
   if (!res.ok) {
     const detail = (await res.text()).slice(0, 600);
     throw new Error(`LLM provider HTTP ${res.status}: ${detail}`);
@@ -139,10 +216,15 @@ async function* parseSse(res: Response): AsyncGenerator<Record<string, unknown>>
   if (!reader) throw new Error("LLM provider returned no stream body.");
   const decoder = new TextDecoder();
   let buffer = "";
+  let sawFirstChunk = false;
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
+    if (!sawFirstChunk && value && value.length > 0) {
+      sawFirstChunk = true;
+      onFirstChunk?.();
+    }
     buffer += decoder.decode(value, { stream: true });
     let idx: number;
     while ((idx = buffer.indexOf("\n\n")) !== -1) {
@@ -197,7 +279,11 @@ function openAiMessages(messages: ProviderMessage[]) {
  * text: delta.reasoning_content / delta.reasoning and <think> blocks never leak
  * into the chat bubble.
  */
-async function* parseOpenAiStream(res: Response, options?: StreamOptions): AsyncGenerator<ProviderEvent> {
+async function* parseOpenAiStream(
+  res: Response,
+  options?: StreamOptions,
+  onFirstChunk?: () => void
+): AsyncGenerator<ProviderEvent> {
   const partial = new Map<number, { id: string; name: string; args: string }>();
   let inThinkTag = false;
   let thinkCarry = "";
@@ -239,7 +325,7 @@ async function* parseOpenAiStream(res: Response, options?: StreamOptions): Async
     return out;
   };
 
-  for await (const chunk of parseSse(res)) {
+  for await (const chunk of parseSse(res, onFirstChunk)) {
     const choices = chunk.choices as
       | Array<{ delta?: { content?: string; reasoning_content?: string; reasoning?: string; tool_calls?: Array<any> }; finish_reason?: string | null }>
       | undefined;
@@ -294,10 +380,11 @@ async function* parseOpenAiStream(res: Response, options?: StreamOptions): Async
  *  to explicitly opt in. */
 export function nvidiaReasoningParams(model: string): Record<string, unknown> {
   if (process.env.NVIDIA_ENABLE_THINKING?.trim().toLowerCase() === "true") return {};
-  if (/lightning/i.test(model)) {
-    return { chat_template_kwargs: { enable_thinking: false } };
+  // Super-VL supports reasoning_effort "none"; other Nemotron families disable thinking
+  // via chat_template_kwargs. Both are dropped automatically on a 400 rejection.
+  if (/super[-_]?vl/i.test(model)) {
+    return { reasoning_effort: "none" };
   }
-  // super-vl and custom Nemotron models: disable thinking by default; dropped on 400 rejection.
   return { chat_template_kwargs: { enable_thinking: false } };
 }
 
@@ -306,70 +393,77 @@ class NvidiaProvider implements ChatProvider {
   constructor(private apiKey: string, private model: string) {}
 
   async *stream(messages: ProviderMessage[], options?: StreamOptions): AsyncGenerator<ProviderEvent> {
-    const reasoning = nvidiaReasoningParams(this.model);
-    const toolParams = openAiToolParams(options);
+    const guard = createProviderGuard(options?.signal);
+    const policy: RetryPolicy = {
+      fallbackAvailable: options?.fallbackAvailable,
+      signal: guard.controller.signal,
+    };
     const url = "https://integrate.api.nvidia.com/v1/chat/completions";
-    let res: Response;
-
-    try {
-      res = await fetchWithProviderRetry(
+    const toolParams = openAiToolParams(options);
+    const headers = {
+      authorization: `Bearer ${this.apiKey}`,
+      "content-type": "application/json",
+      accept: "text/event-stream",
+    };
+    const makeBody = (reasoning: Record<string, unknown>) =>
+      JSON.stringify({
+        model: this.model,
+        messages: openAiMessages(messages),
+        ...toolParams,
+        stream: true,
+        temperature: 0.2,
+        max_tokens: 2400,
+        ...reasoning,
+      });
+    const doFetch = (reasoning: Record<string, unknown>) =>
+      fetchWithProviderRetry(
         url,
         () => ({
           method: "POST",
-          headers: {
-            authorization: `Bearer ${this.apiKey}`,
-            "content-type": "application/json",
-            accept: "text/event-stream",
-          },
-          body: JSON.stringify({
-            model: this.model,
-            messages: openAiMessages(messages),
-            ...toolParams,
-            stream: true,
-            temperature: 0.2,
-            max_tokens: 2400,
-            ...reasoning,
-          }),
+          headers,
+          body: makeBody(reasoning),
+          signal: guard.controller.signal,
         }),
-        this.label
+        this.label,
+        policy
       );
-    } catch (err) {
-      // Custom models may reject reasoning_effort / chat_template_kwargs with 400.
-      if (
-        err instanceof ProviderHttpError &&
-        err.status === 400 &&
-        Object.keys(reasoning).length > 0 &&
-        /reasoning_effort|chat_template_kwargs|enable_thinking|unrecognized|unexpected|extra_forbidden|not supported/i.test(
-          err.detail
-        )
-      ) {
-        console.warn(`[agent-provider] nvidia rejected thinking parameter; retrying without it`);
-        res = await fetchWithProviderRetry(
-          url,
-          () => ({
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${this.apiKey}`,
-              "content-type": "application/json",
-              accept: "text/event-stream",
-            },
-            body: JSON.stringify({
-              model: this.model,
-              messages: openAiMessages(messages),
-              ...toolParams,
-              stream: true,
-              temperature: 0.2,
-              max_tokens: 2400,
-            }),
-          }),
-          this.label
-        );
-      } else {
-        throw err;
-      }
-    }
 
-    yield* parseOpenAiStream(res, options);
+    try {
+      const reasoning = nvidiaReasoningParams(this.model);
+      let res: Response;
+      try {
+        res = await doFetch(reasoning);
+      } catch (err) {
+        // Custom models may reject reasoning_effort / chat_template_kwargs with 400.
+        if (
+          err instanceof ProviderHttpError &&
+          err.status === 400 &&
+          Object.keys(reasoning).length > 0 &&
+          /reasoning_effort|chat_template_kwargs|enable_thinking|unrecognized|unexpected|extra_forbidden|not supported/i.test(
+            err.detail
+          )
+        ) {
+          console.warn(`[agent-provider] nvidia rejected thinking parameter; retrying without it`);
+          res = await doFetch({});
+        } else {
+          throw err;
+        }
+      }
+      yield* parseOpenAiStream(res, options, guard.clearTtft);
+    } catch (err) {
+      if (guard.isTimedOut() && !guard.isExternalAborted()) {
+        throw new ProviderHttpError(
+          this.label,
+          0,
+          true,
+          "ttft_timeout",
+          `No provider response within ${TTFT_TIMEOUT_MS}ms`
+        );
+      }
+      throw err;
+    } finally {
+      guard.cleanup();
+    }
   }
 }
 
@@ -383,14 +477,19 @@ class GroqProvider implements ChatProvider {
 
   async *stream(messages: ProviderMessage[], options?: StreamOptions): AsyncGenerator<ProviderEvent> {
     const url = "https://api.groq.com/openai/v1/chat/completions";
+    const guard = createProviderGuard(options?.signal);
+    const policy: RetryPolicy = {
+      fallbackAvailable: options?.fallbackAvailable,
+      signal: guard.controller.signal,
+    };
     const toolParams = openAiToolParams(options);
     const headers = {
       authorization: `Bearer ${this.apiKey}`,
       "content-type": "application/json",
     };
     // gpt-oss reasoning tokens count against max_completion_tokens and default to medium.
-    // Use low+hidden to leave budget for tool calls/content; drop reasoning_format only if
-    // the endpoint rejects it (400). Never use "raw" with tool calling.
+    // Use low + parsed to leave budget for tool calls/content while keeping reasoning out of
+    // visible text; drop reasoning_format only if the endpoint rejects it (400).
     const makeBody = (maxTokens: number, includeReasoningFormat = true) =>
       JSON.stringify({
         model: this.model,
@@ -400,15 +499,21 @@ class GroqProvider implements ChatProvider {
         temperature: 0.2,
         max_completion_tokens: maxTokens,
         reasoning_effort: "low",
-        ...(includeReasoningFormat ? { reasoning_format: "hidden" } : {}),
+        ...(includeReasoningFormat ? { reasoning_format: "parsed" } : {}),
       });
 
     const streamOnce = async (maxTokens: number, includeReasoningFormat = true) => {
       try {
         return await fetchWithProviderRetry(
           url,
-          () => ({ method: "POST", headers, body: makeBody(maxTokens, includeReasoningFormat) }),
-          this.label
+          () => ({
+            method: "POST",
+            headers,
+            body: makeBody(maxTokens, includeReasoningFormat),
+            signal: guard.controller.signal,
+          }),
+          this.label,
+          policy
         );
       } catch (err) {
         if (
@@ -420,8 +525,14 @@ class GroqProvider implements ChatProvider {
           console.warn(`[agent-provider] ${this.label} rejected reasoning_format; retrying without it`);
           return await fetchWithProviderRetry(
             url,
-            () => ({ method: "POST", headers, body: makeBody(maxTokens, false) }),
-            this.label
+            () => ({
+              method: "POST",
+              headers,
+              body: makeBody(maxTokens, false),
+              signal: guard.controller.signal,
+            }),
+            this.label,
+            policy
           );
         }
         throw err;
@@ -429,19 +540,36 @@ class GroqProvider implements ChatProvider {
     };
 
     try {
-      const res = await streamOnce(2400);
-      yield* parseOpenAiStream(res, options);
+      try {
+        const res = await streamOnce(2400);
+        yield* parseOpenAiStream(res, options, guard.clearTtft);
+      } catch (err) {
+        if (guard.isExternalAborted()) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/empty_model_completion(?::length)?/i.test(msg)) {
+          console.warn(
+            `[agent-provider] ${this.label} empty completion (${msg}); retrying once with max_completion_tokens=3200 without reasoning_format`
+          );
+          guard.armTtft();
+          const retry = await streamOnce(3200, false);
+          yield* parseOpenAiStream(retry, options, guard.clearTtft);
+          return;
+        }
+        throw err;
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/empty_model_completion(?::length)?/i.test(msg)) {
-        console.warn(
-          `[agent-provider] ${this.label} empty completion (${msg}); retrying once with max_completion_tokens=3200 without reasoning_format`
+      if (guard.isTimedOut() && !guard.isExternalAborted()) {
+        throw new ProviderHttpError(
+          this.label,
+          0,
+          true,
+          "ttft_timeout",
+          `No provider response within ${TTFT_TIMEOUT_MS}ms`
         );
-        const retry = await streamOnce(3200, false);
-        yield* parseOpenAiStream(retry, options);
-        return;
       }
       throw err;
+    } finally {
+      guard.cleanup();
     }
   }
 }
@@ -483,43 +611,71 @@ class GeminiProvider implements ChatProvider {
   constructor(private apiKey: string, private model: string) {}
 
   async *stream(messages: ProviderMessage[], options?: StreamOptions): AsyncGenerator<ProviderEvent> {
+    const guard = createProviderGuard(options?.signal);
+    const policy: RetryPolicy = {
+      fallbackAvailable: options?.fallbackAvailable,
+      signal: guard.controller.signal,
+    };
     const { system, contents } = geminiContents(messages);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:streamGenerateContent?alt=sse`;
-    const res = await fetchWithProviderRetry(
-      url,
-      () => ({
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-goog-api-key": this.apiKey,
-        },
-        body: JSON.stringify({
-          contents,
-          systemInstruction: { parts: [{ text: system }] },
-          ...(options?.textOnly ? {} : { tools: geminiToolDefinitions() }),
-          generationConfig: { temperature: 0.2, maxOutputTokens: 1200 },
+    try {
+      const res = await fetchWithProviderRetry(
+        url,
+        () => ({
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-goog-api-key": this.apiKey,
+          },
+          body: JSON.stringify({
+            contents,
+            systemInstruction: { parts: [{ text: system }] },
+            ...(options?.textOnly ? {} : { tools: geminiToolDefinitions() }),
+            generationConfig: { temperature: 0.2, maxOutputTokens: 1200 },
+          }),
+          signal: guard.controller.signal,
         }),
-      }),
-      this.label
-    );
+        this.label,
+        policy
+      );
 
-    const calls: AgentToolCall[] = [];
-    for await (const chunk of parseSse(res)) {
-      const candidates = chunk.candidates as Array<{ content?: { parts?: Array<Record<string, any>> } }> | undefined;
-      for (const part of candidates?.[0]?.content?.parts ?? []) {
-        if (typeof part.text === "string" && part.text) {
-          yield { type: "text", text: part.text };
-        }
-        if (part.functionCall?.name) {
-          calls.push({
-            id: `call_${calls.length + 1}`,
-            name: String(part.functionCall.name),
-            arguments: (part.functionCall.args ?? {}) as Record<string, unknown>,
-          });
+      const calls: AgentToolCall[] = [];
+      let emittedAny = false;
+      for await (const chunk of parseSse(res, guard.clearTtft)) {
+        const candidates = chunk.candidates as Array<{ content?: { parts?: Array<Record<string, any>> } }> | undefined;
+        for (const part of candidates?.[0]?.content?.parts ?? []) {
+          if (typeof part.text === "string" && part.text) {
+            emittedAny = true;
+            yield { type: "text", text: part.text };
+          }
+          if (part.functionCall?.name) {
+            calls.push({
+              id: `call_${calls.length + 1}`,
+              name: String(part.functionCall.name),
+              arguments: (part.functionCall.args ?? {}) as Record<string, unknown>,
+            });
+          }
         }
       }
+      if (calls.length) {
+        emittedAny = true;
+        yield { type: "tool_calls", calls };
+      }
+      if (!emittedAny) throw new Error("empty_model_completion");
+    } catch (err) {
+      if (guard.isTimedOut() && !guard.isExternalAborted()) {
+        throw new ProviderHttpError(
+          this.label,
+          0,
+          true,
+          "ttft_timeout",
+          `No provider response within ${TTFT_TIMEOUT_MS}ms`
+        );
+      }
+      throw err;
+    } finally {
+      guard.cleanup();
     }
-    if (calls.length) yield { type: "tool_calls", calls };
   }
 }
 

@@ -110,8 +110,8 @@ export const TOOL_JSON_SCHEMAS: Record<ToolName, JSONSchema> = {
   search_restaurants: {
     type: "object",
     properties: {
-      query: S.str("Free-text search over name, cuisine, description"),
-      cuisine: S.str("Cuisine filter (case-insensitive substring)"),
+      query: S.str("Single dish/restaurant keyword (e.g. biryani, dosa, paneer). Never pass meal phrases or budget text like 'spicy veg dinner under 300' — use structured filters for those."),
+      cuisine: S.str("Broad cuisine category filter (e.g. North Indian, South Indian, Chinese, Desserts, Street Food, Healthy, Seafood). Never pass a specific dish like biryani, curry, or dosa here — put dish names in query."),
       maxPrice: S.int("Restaurant price BAND 1-4 only (1=budget,2=mid,3=premium,4=luxury). NOT rupees. Do NOT use this for a rupee budget like \"under ₹300\".", 1, 4),
       minRating: S.num("Minimum rating", 0, 5),
       maxEtaMinutes: S.int("Max estimated delivery minutes", 1),

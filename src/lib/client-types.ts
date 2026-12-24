@@ -45,11 +45,17 @@ export type ChatToolTrace = {
   durationMs: number;
 };
 
+export type ChatTurnStatus = "streaming" | "done" | "stopped" | "error" | "interrupted";
+
 export type ChatMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
   traces?: ChatToolTrace[];
+  /** Optional turn lifecycle state (assistant messages). */
+  status?: ChatTurnStatus;
+  /** Human-readable failure reason when status is error/interrupted. */
+  error?: string;
 };
 
 export type OrderRecord = {

@@ -186,11 +186,11 @@ async function main() {
     // 5. IST/Weather
     const weatherSource = readFileSync(resolve(process.cwd(), "src/lib/agent/weather.ts"), "utf8");
     const hasWeatherBlock = weatherSource.includes("[CONTEXT_WEATHER_TIME]") && weatherSource.includes("Open-Meteo");
-    const hasTimeout = /3000/.test(weatherSource) && /AbortController/.test(weatherSource);
+    const hasTimeout = /FETCH_TIMEOUT_MS\s*=\s*700\b/.test(weatherSource) && /AbortController/.test(weatherSource);
     const hasCache = /15\s*\*\s*60\s*\*\s*1000/.test(weatherSource);
     const hasAttribution = /CC BY 4\.0/.test(weatherSource) && /open-meteo\.com/.test(weatherSource);
     const hasFallback = weatherSource.includes("ist-only") && weatherSource.includes("unavailable");
-    record("M6 IST/Weather context wired", hasWeatherBlock && hasTimeout && hasCache && hasAttribution && hasFallback, `block=${hasWeatherBlock} timeout3s=${hasTimeout} cache15m=${hasCache} ccBy40=${hasAttribution} fallback=${hasFallback}`);
+    record("M6 IST/Weather context wired", hasWeatherBlock && hasTimeout && hasCache && hasAttribution && hasFallback, `block=${hasWeatherBlock} timeout700ms=${hasTimeout} cache15m=${hasCache} ccBy40=${hasAttribution} fallback=${hasFallback}`);
 
     // 6. Voice safety audit
     const hasSR = chatPanel.includes("SpeechRecognition") && chatPanel.includes("webkitSpeechRecognition");

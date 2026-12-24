@@ -1,7 +1,8 @@
 /**
  * IST time-of-day + live weather context (Open-Meteo, no API key).
  * - Open-Meteo forecast API, CC BY 4.0: https://open-meteo.com/
- * - 3s timeout, in-memory cache (~15 min per city), clean fallback to IST time only.
+ * - Uncached fetch capped at 700ms; in-memory cache (~15 min per city) is instant.
+ * - Clean fallback to IST time only.
  */
 
 type WeatherSnapshot = {
@@ -15,6 +16,7 @@ type WeatherSnapshot = {
 };
 
 const CACHE_TTL_MS = 15 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 700;
 const cache = new Map<string, { at: number; value: WeatherSnapshot }>();
 
 function istParts(now = new Date()): { hour: number; minute: number; label: string } {
@@ -67,12 +69,11 @@ export async function getWeatherTimeContext(lat: number, lng: number, city: stri
   }
 
   const base: WeatherSnapshot = { bucket, istLabel: label, source: "ist-only" };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(String(lat))}&longitude=${encodeURIComponent(String(lng))}&current=temperature_2m,precipitation,weather_code&timezone=Asia%2FKolkata`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
     const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
-    clearTimeout(timer);
     if (!res.ok) throw new Error(`weather ${res.status}`);
     const data = (await res.json()) as any;
     const current = data?.current ?? {};
@@ -90,6 +91,8 @@ export async function getWeatherTimeContext(lat: number, lng: number, city: stri
   } catch {
     cache.set(key, { at: Date.now(), value: base });
     return formatBlock(base, city);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

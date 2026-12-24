@@ -12,38 +12,46 @@ function inr(value: number): string {
 
 /** Compact, server-generated trusted state injected on every assistant turn. */
 export async function buildAgentContext(user: TGUser): Promise<string> {
-  const cart = await getCartPayload(user);
-
-  const recentOrders = await db
+  const cartPromise = getCartPayload(user);
+  const recentOrdersPromise = db
     .select()
     .from(orders)
     .where(eq(orders.userId, user.id))
     .orderBy(desc(orders.createdAt))
     .limit(5);
-
-  const cartHash =
-    cart.cart && cart.items.length
-      ? computeCartHash(
-          cart.cart.restaurantId,
-          cart.items.map((i) => ({ dishId: i.dishId, quantity: i.quantity }))
-        )
-      : null;
-
-  const pending = cartHash
-    ? await db
-        .select({ confirmationId: orderConfirmations.confirmationId, expiresAt: orderConfirmations.expiresAt })
-        .from(orderConfirmations)
-        .where(
-          and(
-            eq(orderConfirmations.userId, user.id),
-            eq(orderConfirmations.cartHash, cartHash),
-            isNull(orderConfirmations.usedAt),
-            gt(orderConfirmations.expiresAt, new Date())
+  const weatherPromise = getWeatherTimeContext(user.lat, user.lng, user.city);
+  const pendingPromise = cartPromise.then(async (c) => {
+    const hash =
+      c.cart && c.items.length
+        ? computeCartHash(
+            c.cart.restaurantId,
+            c.items.map((i) => ({ dishId: i.dishId, quantity: i.quantity }))
           )
+        : null;
+    if (!hash) return { hash: null as string | null, rows: [] as Array<{ confirmationId: string; expiresAt: Date }> };
+    const rows = await db
+      .select({ confirmationId: orderConfirmations.confirmationId, expiresAt: orderConfirmations.expiresAt })
+      .from(orderConfirmations)
+      .where(
+        and(
+          eq(orderConfirmations.userId, user.id),
+          eq(orderConfirmations.cartHash, hash),
+          isNull(orderConfirmations.usedAt),
+          gt(orderConfirmations.expiresAt, new Date())
         )
-        .orderBy(desc(orderConfirmations.createdAt))
-        .limit(1)
-    : [];
+      )
+      .orderBy(desc(orderConfirmations.createdAt))
+      .limit(1);
+    return { hash, rows };
+  });
+
+  const [cart, recentOrders, weatherBlock, pendingResult] = await Promise.all([
+    cartPromise,
+    recentOrdersPromise,
+    weatherPromise,
+    pendingPromise,
+  ]);
+  const pending = pendingResult.rows;
 
   const cartLines = cart.items.map(
     (i) => `  - ${i.name} [dish_id=${i.dishId}] qty=${i.quantity} × ${inr(i.unitPrice)} = ${inr(i.lineTotal)}`
@@ -100,8 +108,6 @@ export async function buildAgentContext(user: TGUser): Promise<string> {
     topRestLine,
     "[/USER_ORDER_HISTORY]",
   ].join("\n");
-
-  const weatherBlock = await getWeatherTimeContext(user.lat, user.lng, user.city);
 
   return `${cartBlock}\n\n${historyBlock}\n\n${weatherBlock}`;
 }

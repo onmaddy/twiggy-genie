@@ -27,8 +27,100 @@ const ORDER_PLACED_CLAIM_RE =
   /\b(order (has been|is|was)?\s*placed|placed your order|order confirmed|successfully (ordered|placed)|your order is (on its way|confirmed|placed)|order id\b)/i;
 
 const MAX_TOOL_ROUNDS = 6;
+const MAX_SEARCH_CALLS_PER_TURN = 2;
+const GREETING_REPLY = "Hey! What are you craving today?";
+const GREETING_REPEAT_REPLY = "Hi again! What would you like to eat today?";
+const EMPTY_CART_FOLLOWUP_REPLY =
+  "I don't have an order pending yet — tell me what you'd like to eat (cuisine, dish, or budget) and I'll find safe options.";
+const GREETING_TOKEN_PATTERN =
+  "hi+|hey+|hello+|helo|namaste|namaskar|salam|assalamualaikum|yo|hola|good (?:morning|afternoon|evening)|genie";
+const GREETING_RE = new RegExp(`^(?:${GREETING_TOKEN_PATTERN})(?: (?:${GREETING_TOKEN_PATTERN}|there))*$`);
 
 type SuccessfulAction = { name: ToolName; args: Record<string, unknown> };
+
+function normalizeGreetingText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Narrow greeting-only detector: never matches messages with an ordering intent. */
+function isGreetingMessage(text: string): boolean {
+  const normalized = normalizeGreetingText(text);
+  return normalized.length > 0 && normalized.length <= 40 && GREETING_RE.test(normalized);
+}
+
+function isGreetingLikeAssistant(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed === GREETING_REPLY) return true;
+  if (trimmed.length > 140) return false;
+  if (!/^(hey|hi|hello|namaste)\b/i.test(trimmed)) return false;
+  return /\b(craving|order|help|today|hungry|chahiye|batao)\b/i.test(trimmed);
+}
+
+function isBareConfirmMessage(text: string): boolean {
+  return BARE_CONFIRM.test(text.trim());
+}
+
+/**
+ * Normalize client history before it reaches the model:
+ * - drops blank/whitespace assistant and user turns,
+ * - collapses repeated greeting exchanges (e.g. repeated "Hey hi" after a greeting),
+ * - joins consecutive user turns and drops exact duplicate consecutive user text.
+ */
+function sanitizeHistory(raw: IncomingMessage[]): IncomingMessage[] {
+  const clean: IncomingMessage[] = [];
+  for (const m of raw) {
+    if (!m || (m.role !== "user" && m.role !== "assistant")) continue;
+    if (typeof m.content !== "string") continue;
+    const content = m.content.trim();
+    if (!content) continue;
+    clean.push({ role: m.role, content });
+  }
+
+  const hasLaterNonGreetingUser = (idx: number) =>
+    clean.slice(idx + 1).some((m) => m.role === "user" && !isGreetingMessage(m.content));
+
+  const kept: IncomingMessage[] = [];
+  let seenGreetingUser = false;
+  for (let i = 0; i < clean.length; i++) {
+    const m = clean[i];
+    if (m.role === "user" && isGreetingMessage(m.content)) {
+      if (seenGreetingUser && hasLaterNonGreetingUser(i)) {
+        // Repeated greeting noise: drop this turn and its canned greeting reply.
+        if (
+          clean[i + 1]?.role === "assistant" &&
+          isGreetingLikeAssistant(clean[i + 1].content)
+        ) {
+          i++;
+        }
+        continue;
+      }
+      seenGreetingUser = true;
+    }
+    kept.push(m);
+  }
+
+  const out: IncomingMessage[] = [];
+  for (const m of kept) {
+    const prev = out[out.length - 1];
+    if (prev && prev.role === m.role) {
+      if (m.role === "user") {
+        if (prev.content.toLowerCase() === m.content.toLowerCase()) continue;
+        if (isGreetingMessage(prev.content) && isGreetingMessage(m.content)) continue;
+        out[out.length - 1] = { role: "user", content: `${prev.content}\n${m.content}` };
+      } else {
+        out[out.length - 1] = { role: "assistant", content: m.content };
+      }
+      continue;
+    }
+    out.push(m);
+  }
+  return out.slice(-20);
+}
 
 /** Detect assistant claims of cart/order mutations that no successful tool supports. */
 function hasPhantomClaim(text: string, successes: SuccessfulAction[]): boolean {
@@ -110,6 +202,15 @@ export async function POST(req: Request) {
       { status: 503, headers: { "content-type": "application/json" } }
     );
   }
+  if (!chain.length) {
+    return new Response(
+      JSON.stringify({
+        error: "llm_not_configured",
+        message: "LLM provider not configured: set NVIDIA_API_KEY, GEMINI_API_KEY, or GROQ_API_KEY in .env.local.",
+      }),
+      { status: 503, headers: { "content-type": "application/json" } }
+    );
+  }
 
   let body: { messages?: IncomingMessage[] };
   try {
@@ -121,11 +222,8 @@ export async function POST(req: Request) {
     });
   }
 
-  const history = Array.isArray(body.messages)
-    ? body.messages
-        .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
-        .slice(-20)
-    : [];
+  const rawMessages = Array.isArray(body.messages) ? body.messages.slice(-40) : [];
+  const history = sanitizeHistory(rawMessages);
   if (!history.length || history[history.length - 1].role !== "user") {
     return new Response(JSON.stringify({ error: "invalid_messages", message: "A user message is required." }), {
       status: 400,
@@ -133,19 +231,83 @@ export async function POST(req: Request) {
     });
   }
   const latestUserText = history[history.length - 1].content;
+  let prevAssistantMsg = "";
+  for (let i = history.length - 2; i >= 0; i--) {
+    if (history[i].role === "assistant") {
+      prevAssistantMsg = history[i].content;
+      break;
+    }
+  }
+  const greetingFastPath = isGreetingMessage(latestUserText);
+  const repeatedGreetingFastPath =
+    greetingFastPath &&
+    history
+      .slice(0, -1)
+      .some((m) => m.role === "assistant" && isGreetingLikeAssistant(m.content));
+  const emptyCartFollowupFastPath =
+    !greetingFastPath &&
+    isBareConfirmMessage(latestUserText) &&
+    isGreetingLikeAssistant(prevAssistantMsg);
+  const fastPath = greetingFastPath
+    ? "greeting"
+    : emptyCartFollowupFastPath
+    ? "empty_cart_followup"
+    : undefined;
 
   const encoder = new TextEncoder();
+  const clientAbort = new AbortController();
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let closeCalled = false;
+  let enqueueFailed = false;
+  let doneEmitted = false;
+  const clearHeartbeat = () => {
+    if (heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
+  };
+  const onReqAbort = () => {
+    clientAbort.abort();
+    clearHeartbeat();
+  };
+  if (req.signal.aborted) onReqAbort();
+  else req.signal.addEventListener("abort", onReqAbort, { once: true });
+
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      const send = (event: Record<string, unknown>) => {
+      const sendRaw = (chunk: string) => {
+        if (closeCalled || enqueueFailed) return false;
         try {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+          controller.enqueue(encoder.encode(chunk));
+          return true;
         } catch {
-          // Client disconnected.
+          enqueueFailed = true;
+          clearHeartbeat();
+          return false;
+        }
+      };
+      const send = (event: Record<string, unknown>) => {
+        if (closeCalled || enqueueFailed) return false;
+        return sendRaw(`data: ${JSON.stringify(event)}\n\n`);
+      };
+      const sendDone = () => {
+        if (doneEmitted) return;
+        doneEmitted = true;
+        send({ type: "done" });
+      };
+      const safeClose = () => {
+        if (closeCalled) return;
+        closeCalled = true;
+        clearHeartbeat();
+        req.signal.removeEventListener("abort", onReqAbort);
+        try {
+          controller.close();
+        } catch {
+          // Already closed.
         }
       };
 
-      // Walk the provider chain on 429, 404 model_not_found, or 5xx.
+      // Walk the provider chain on 429, 404 model_not_found, 5xx, empty completion, or TTFT timeout.
       let chainIndex = 0;
       const streamWithFallback = async function* (
         messages: ProviderMessage[],
@@ -153,11 +315,19 @@ export async function POST(req: Request) {
       ): AsyncGenerator<ProviderEvent> {
         while (chainIndex < chain.length) {
           const current = chain[chainIndex];
+          const next = chain[chainIndex + 1];
           try {
-            for await (const event of current.stream(messages, options)) yield event;
+            for await (const event of current.stream(messages, {
+              ...options,
+              signal: clientAbort.signal,
+              fallbackAvailable: Boolean(next),
+            })) {
+              if (clientAbort.signal.aborted) return;
+              yield event;
+            }
             return;
           } catch (err) {
-            const next = chain[chainIndex + 1];
+            if (clientAbort.signal.aborted) throw err;
             const msg = err instanceof Error ? err.message : String(err);
             const emptyCompletion = /empty_model_completion/i.test(msg);
             if ((!isFallbackError(err) && !emptyCompletion) || !next) throw err;
@@ -181,7 +351,30 @@ export async function POST(req: Request) {
       };
 
       try {
-        send({ type: "meta", provider: chain[0].label });
+        // Emit meta + ping immediately at byte 0 so proxies/Safari start streaming right away.
+        send({
+          type: "meta",
+          provider: chain[0].label,
+          ...(fastPath ? { fastPath } : {}),
+        });
+        sendRaw(": ping\n\n");
+        heartbeat = setInterval(() => {
+          if (!closeCalled && !enqueueFailed) sendRaw(": ping\n\n");
+        }, 8000);
+
+        if (fastPath) {
+          send({
+            type: "text",
+            text: greetingFastPath
+              ? repeatedGreetingFastPath
+                ? GREETING_REPEAT_REPLY
+                : GREETING_REPLY
+              : EMPTY_CART_FOLLOWUP_REPLY,
+          });
+          sendDone();
+          return;
+        }
+
         const messages: ProviderMessage[] = [
           { role: "system", content: await buildAgentSystemPrompt(user) },
           ...history.map((m) => ({ role: m.role, content: m.content } as ProviderMessage)),
@@ -191,10 +384,6 @@ export async function POST(req: Request) {
         let correctionRetries = 0;
         let emittedVisibleText = false;
         const verifiedToolSummaries: string[] = [];
-        const prevAssistantMsg =
-          history.length >= 2 && history[history.length - 2].role === "assistant"
-            ? history[history.length - 2].content
-            : "";
         const prevHighValuePrompt = (() => {
           const asksHighValue =
             /(?:above|over|>|exceeds?)\s*(?:₹|rs\.?|inr)?\s*2,?000|high[- ]value|second\s+confirmation/i.test(prevAssistantMsg) &&
@@ -214,10 +403,17 @@ export async function POST(req: Request) {
         const menuCache = new Map<string, string>();
         const searchCache = new Map<string, string>();
         const verifiedDishIds = new Set<string>();
+        let searchExecutedCount = 0;
+        let firstSearchReturnedZero = false;
+        let contextDirty = false;
 
         for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-          // Fresh cart + order history on every provider turn.
-          messages[0] = { role: "system", content: await buildAgentSystemPrompt(user) };
+          // Refresh trusted cart/history context only after a state-changing tool
+          // (initial context is already fresh from before the loop).
+          if (round > 0 && contextDirty) {
+            messages[0] = { role: "system", content: await buildAgentSystemPrompt(user) };
+            contextDirty = false;
+          }
 
           let emittedToolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
           let roundText = "";
@@ -250,9 +446,9 @@ export async function POST(req: Request) {
               });
               break;
             }
-            if (roundText) {
+            if (roundText.trim()) {
               emittedVisibleText = true;
-              send({ type: "text", text: roundText });
+              send({ type: "text", text: roundText.trim() });
               break;
             }
             // Tool-only round with no visible text: if this was the last round,
@@ -431,6 +627,30 @@ export async function POST(req: Request) {
               }
             }
 
+            // Cap redundant distinct searches (first returning 0 may retry with broader filters).
+            if (
+              name === "search_restaurants" &&
+              searchExecutedCount >= MAX_SEARCH_CALLS_PER_TURN &&
+              !firstSearchReturnedZero
+            ) {
+              const rejection = guardrailRejection(
+                "SEARCH_LIMIT_REACHED",
+                `At most ${MAX_SEARCH_CALLS_PER_TURN} distinct search_restaurants calls are allowed per turn. Use the restaurants already returned (call get_menu on the best match) or answer with the verified results you have.`
+              );
+              const text = rejection.content[0].text;
+              send({
+                type: "tool_trace",
+                name,
+                argsSummary: summarizeArgs(name, rawArgs),
+                result: JSON.parse(text),
+                errorCode: "SEARCH_LIMIT_REACHED",
+                isError: true,
+                durationMs: 0,
+              });
+              toolMessages.push({ role: "tool", toolCallId: call.id, name, content: text });
+              continue;
+            }
+
             const { trace, resultText } = await executeBoundTool(user, name, rawArgs, {
               latestUserText,
             });
@@ -463,7 +683,19 @@ export async function POST(req: Request) {
                   // Ignore non-JSON tool results.
                 }
               }
-              if (name === "search_restaurants") searchCache.set(searchCacheKey(rawArgs), resultText);
+              if (name === "search_restaurants") {
+                searchCache.set(searchCacheKey(rawArgs), resultText);
+                searchExecutedCount++;
+                if (searchExecutedCount === 1) {
+                  try {
+                    const parsed = JSON.parse(resultText);
+                    const count = Array.isArray(parsed?.restaurants) ? parsed.restaurants.length : -1;
+                    if (count === 0) firstSearchReturnedZero = true;
+                  } catch {
+                    // Ignore non-JSON tool results.
+                  }
+                }
+              }
               if (name === "preview_order") {
                 const rawRes = (trace.result ?? null) as Record<string, unknown> | null;
                 const total = Number(rawRes?.totalAmount ?? 0);
@@ -473,6 +705,14 @@ export async function POST(req: Request) {
               }
               if (name === "add_to_cart" || name === "preview_order" || name === "place_order") {
                 successes.push({ name, args: rawArgs });
+              }
+              if (
+                name === "add_to_cart" ||
+                name === "preview_order" ||
+                name === "place_order" ||
+                name === "cancel_order"
+              ) {
+                contextDirty = true;
               }
             }
             send(trace);
@@ -558,18 +798,24 @@ Please adjust your budget, spice, or ETA — I will never relax diet or allergen
           }
         }
 
-        send({ type: "done" });
+        sendDone();
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Unexpected agent error.";
-        send({ type: "error", code: "AGENT_ERROR", message });
-        send({ type: "done" });
-      } finally {
-        try {
-          controller.close();
-        } catch {
-          // Already closed.
+        if (!clientAbort.signal.aborted && !closeCalled && !enqueueFailed) {
+          const message = err instanceof Error ? err.message : "Unexpected agent error.";
+          send({ type: "error", code: "AGENT_ERROR", message });
         }
+        sendDone();
+      } finally {
+        clearHeartbeat();
+        sendDone();
+        safeClose();
       }
+    },
+    cancel() {
+      closeCalled = true;
+      clearHeartbeat();
+      clientAbort.abort();
+      req.signal.removeEventListener("abort", onReqAbort);
     },
   });
 

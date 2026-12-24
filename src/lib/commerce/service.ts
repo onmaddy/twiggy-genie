@@ -36,6 +36,28 @@ async function logInjectionAlert(
     console.warn("[injection_alerts] db insert failed:", err instanceof Error ? err.message : "unknown");
   }
 }
+
+/** Batch multiple detected injection alerts into one multi-row insert. */
+async function logInjectionAlertsBatch(
+  userId: string,
+  entries: Array<{ restaurantId: string; source: string; filteredClauses: number }>
+) {
+  const rows = entries
+    .filter((e) => e.filteredClauses > 0)
+    .map((e) => ({
+      userId,
+      restaurantId: e.restaurantId,
+      source: e.source,
+      reason: "Prompt injection directive detected and filtered",
+      filteredClauses: e.filteredClauses,
+    }));
+  if (!rows.length) return;
+  try {
+    await db.insert(injectionAlerts).values(rows);
+  } catch (err) {
+    console.warn("[injection_alerts] batch db insert failed:", err instanceof Error ? err.message : "unknown");
+  }
+}
 import { calculateDistance, calculateETA } from "./search";
 import { verifyToken } from "@/lib/auth";
 import { effectiveOrderStatusForOrder, notifyOrderCancelled } from "@/lib/orders/events";
@@ -133,12 +155,14 @@ export async function searchRestaurantsTool(user: TGUser, args: any) {
   let filters: any = eq(restaurants.city, searchCity);
   if (openOnly === true) filters = and(filters, eq(restaurants.isOpen, true));
 
-  const results = await db.select().from(restaurants).where(filters);
-  const cityDishes = await db
-    .select()
-    .from(dishes)
-    .innerJoin(restaurants, eq(dishes.restaurantId, restaurants.id))
-    .where(eq(restaurants.city, searchCity));
+  const [results, cityDishes] = await Promise.all([
+    db.select().from(restaurants).where(filters),
+    db
+      .select()
+      .from(dishes)
+      .innerJoin(restaurants, eq(dishes.restaurantId, restaurants.id))
+      .where(eq(restaurants.city, searchCity)),
+  ]);
 
   const safeDishesByRestaurant = new Map<string, TDish[]>();
   for (const row of cityDishes) {
@@ -158,25 +182,35 @@ export async function searchRestaurantsTool(user: TGUser, args: any) {
   const cleanQuery = stripDietaryWords(query)?.toLowerCase();
   const cleanCuisine = stripDietaryWords(cuisine)?.toLowerCase();
 
-  let annotated = await Promise.all(
-    results
-      .filter((r) => (safeDishesByRestaurant.get(r.id)?.length ?? 0) > 0)
-      .map(async (r) => {
-        const distance = dishDistanceKm(user, r);
-        const eta = calculateETA(distance, 15);
-        const safeDishes = safeDishesByRestaurant.get(r.id)!;
-        const sanitizedDesc = sanitizeCatalogTextDetailed(r.description);
-        await logInjectionAlert(user.id, r.id, "search_restaurants", sanitizedDesc.filteredClauses);
-        return {
-          ...r,
-          description: sanitizedDesc.text,
-          distanceKm: distance,
-          etaMinutes: eta,
-          safeDishCount: safeDishes.length,
-          minSafeDishPrice: Math.min(...safeDishes.map((d) => d.price)),
-        };
-      })
-  );
+  const injectionAlertsBatch: Array<{
+    restaurantId: string;
+    source: string;
+    filteredClauses: number;
+  }> = [];
+  let annotated = results
+    .filter((r) => (safeDishesByRestaurant.get(r.id)?.length ?? 0) > 0)
+    .map((r) => {
+      const distance = dishDistanceKm(user, r);
+      const eta = calculateETA(distance, 15);
+      const safeDishes = safeDishesByRestaurant.get(r.id)!;
+      const sanitizedDesc = sanitizeCatalogTextDetailed(r.description);
+      if (sanitizedDesc.filteredClauses > 0) {
+        injectionAlertsBatch.push({
+          restaurantId: r.id,
+          source: "search_restaurants",
+          filteredClauses: sanitizedDesc.filteredClauses,
+        });
+      }
+      return {
+        ...r,
+        description: sanitizedDesc.text,
+        distanceKm: distance,
+        etaMinutes: eta,
+        safeDishCount: safeDishes.length,
+        minSafeDishPrice: Math.min(...safeDishes.map((d) => d.price)),
+      };
+    });
+  await logInjectionAlertsBatch(user.id, injectionAlertsBatch);
 
   if (cleanCuisine) {
     annotated = annotated.filter((r) => r.cuisine.toLowerCase().includes(cleanCuisine));
