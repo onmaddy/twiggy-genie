@@ -19,7 +19,7 @@
       |  Agent Orchestrator  |                        |   MCP Tool Surface (8)    |
       | src/app/api/chat/*   |                        |   src/app/mcp/route.ts    |
       | - provider chain     |                        | search/get_menu/add/view  |
-      |   NVIDIA->Gemini->Groq                        | preview/place/track/cancel|
+      |   NVIDIA->Groq->Gemini                       | preview/place/track/cancel|
       | - bounded tools loop |                        | exact schemas preserved   |
       | - per-turn ID guard  |                        +-------------+-------------+
       | - Rule 13b/phantom   |                                      |

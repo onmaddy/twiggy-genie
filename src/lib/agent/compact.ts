@@ -122,6 +122,13 @@ function compactGetMenu(obj: any, ctx: CompactContext): unknown {
       Number(a.price ?? 0) - Number(b.price ?? 0)
   );
 
+  // Keep dishes explicitly named by the user (or the prior-turn follow-up
+  // hint) in the visible compact list so the model can never claim a listed
+  // dish is "not on the menu" just because the menu was truncated.
+  const prioritizedSafe = [
+    ...safe.filter((d) => explicitMatches.has(String(d.id))),
+    ...safe.filter((d) => !explicitMatches.has(String(d.id))),
+  ];
   const restaurant = obj?.restaurant;
   const out: any = {
     restaurant: restaurant
@@ -132,7 +139,7 @@ function compactGetMenu(obj: any, ctx: CompactContext): unknown {
           is_open: restaurant.isOpen,
         }
       : null,
-    safe_dishes: safe.slice(0, cap).map((d) => ({
+    safe_dishes: prioritizedSafe.slice(0, cap).map((d) => ({
       id: d.id,
       name: wrapMerchantText(d.name),
       id_name: `${d.id}=${String(d.name ?? "")}`,

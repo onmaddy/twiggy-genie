@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" role="img" aria-label="Salad bowl illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F6FBF2"/><stop offset=".55" stop-color="#D5E9C2"/><stop offset="1" stop-color="#ACCD92"/>
+    </linearGradient>
+    <linearGradient id="bowl" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#E7EADF"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="180" fill="url(#bg)"/>
+  <circle cx="198" cy="34" r="30" fill="#FBFFF8" opacity=".65"/>
+  <ellipse cx="120" cy="148" rx="76" ry="13" fill="#365314" opacity=".14"/>
+  <path d="M56 94h128c-4 32-28 50-64 50s-60-18-64-50z" fill="url(#bowl)"/>
+  <path d="M70 98c-8-14 6-24 20-18 4-12 22-16 30-6 12-8 28 0 28 12 12-2 20 8 14 24H76z" fill="#16A34A"/>
+  <path d="M84 94c10-8 18-8 26-4M124 86c10-4 18-2 24 6" fill="none" stroke="#86EFAC" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="100" cy="104" r="6" fill="#DC2626"/>
+  <circle cx="136" cy="102" r="6" fill="#65A30D"/>
+  <circle cx="150" cy="114" r="5" fill="#FDE047"/>
+  <rect x="112" y="98" width="10" height="10" rx="2" fill="#FFFDF8" stroke="#D6C9B4" stroke-width="1.5"/>
+  <rect x="78" y="112" width="9" height="9" rx="2" fill="#F5D58B"/>
+  <path d="M102 62c-4-7 3-10 0-17M130 58c-4-7 3-10 0-17" fill="none" stroke="#15803D" stroke-width="3" stroke-linecap="round" opacity=".35"/>
+</svg>

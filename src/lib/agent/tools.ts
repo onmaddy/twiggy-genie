@@ -268,7 +268,7 @@ export async function executeBoundTool(
   name: ToolName,
   rawArgs: Record<string, unknown>,
   compactCtx?: Partial<CompactContext>
-): Promise<{ trace: ToolTraceEvent; resultText: string }> {
+): Promise<{ trace: ToolTraceEvent; resultText: string; rawResult: unknown }> {
   const started = Date.now();
   const parsed = TOOL_SCHEMAS[name].safeParse(rawArgs ?? {});
   if (!parsed.success) {
@@ -285,6 +285,7 @@ export async function executeBoundTool(
         durationMs: Date.now() - started,
       },
       resultText,
+      rawResult: JSON.parse(resultText),
     };
   }
   const args = parsed.data as Record<string, any>;
@@ -345,6 +346,7 @@ export async function executeBoundTool(
 
   return {
     resultText: compactResult,
+    rawResult: resultObj,
     trace: {
       type: "tool_trace",
       name,

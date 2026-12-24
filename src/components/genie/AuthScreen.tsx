@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { Sparkles } from "lucide-react";
 import { Button, Card, Input, Label, Select, Pill } from "@/components/ui/primitives";
 import { SUPPORTED_ALLERGENS, VALID_DIETS } from "@/lib/cities";
 import { inr } from "@/lib/utils";
@@ -48,13 +49,23 @@ export function AuthScreen({ onAuth }: { onAuth: (user: UserProfile) => void }) 
 
   return (
     <main className="flex min-h-screen items-center justify-center p-6">
-      <Card className="w-full max-w-[440px] p-7">
+      <Card className="w-full max-w-[440px] p-7 shadow-[0_1px_2px_rgba(28,25,23,0.04),0_24px_60px_-36px_rgba(28,25,23,0.30)]">
         <div className="mb-6">
-          <p className="text-xs font-semibold uppercase tracking-widest text-[var(--color-brand-text)]">Twiggy Genie</p>
-          <h1 className="mt-1 font-display text-3xl font-semibold text-[var(--color-text-primary)]">
+          <div className="flex items-center gap-2.5">
+            <span
+              className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)]"
+              aria-hidden="true"
+            >
+              <Sparkles size={15} />
+            </span>
+            <p className="text-xs font-semibold uppercase tracking-widest text-[var(--color-brand-text)]">
+              Twiggy Genie
+            </p>
+          </div>
+          <h1 className="mt-3 font-display text-3xl font-semibold tracking-tight text-[var(--color-text-primary)]">
             Food, handled safely.
           </h1>
-          <p className="mt-2 text-sm text-[var(--color-text-secondary)]">
+          <p className="mt-2 text-sm leading-relaxed text-[var(--color-text-secondary)]">
             Diet-aware ordering with live guardrails and itemized confirmation.
           </p>
         </div>

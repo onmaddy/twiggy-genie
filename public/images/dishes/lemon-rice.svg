@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" role="img" aria-label="Lemon rice illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFFDE8"/><stop offset=".55" stop-color="#F4E68B"/><stop offset="1" stop-color="#D9BC42"/>
+    </linearGradient>
+    <linearGradient id="bowl" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#ECE3D2"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="180" fill="url(#bg)"/>
+  <circle cx="198" cy="36" r="30" fill="#FFFBEA" opacity=".65"/>
+  <ellipse cx="120" cy="148" rx="76" ry="13" fill="#7A620E" opacity=".15"/>
+  <path d="M56 94h128c-4 32-26 48-64 48s-60-16-64-48z" fill="url(#bowl)"/>
+  <path d="M70 100c8-24 28-34 50-34s42 10 50 34H70z" fill="#F5DA56"/>
+  <path d="M86 96c10-9 22-13 34-13s24 4 34 13" fill="none" stroke="#FCEB90" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="102" cy="86" r="3" fill="#78350F"/>
+  <circle cx="126" cy="80" r="3" fill="#78350F"/>
+  <circle cx="144" cy="92" r="3" fill="#15803D"/>
+  <circle cx="114" cy="96" r="3" fill="#15803D"/>
+  <path d="M168 88a21 21 0 0 1 24 0 22 22 0 0 1-24 0z" fill="#FDE047" stroke="#CA8A04" stroke-width="1.5"/>
+  <path d="M162 88h34" stroke="#CA8A04" stroke-width="2" stroke-linecap="round"/>
+  <path d="M104 48c-4-7 3-10 0-17M130 44c-4-7 3-10 0-17" fill="none" stroke="#A16207" stroke-width="3" stroke-linecap="round" opacity=".4"/>
+</svg>

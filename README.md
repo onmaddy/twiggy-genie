@@ -12,7 +12,7 @@ Twiggy Genie is a single Next.js App Router app that serves both the Genie web c
 - Next.js App Router (TypeScript) — UI + API + MCP on one URL (`next@15.5.31`, `react@19.0.9`, `react-dom@19.0.9`)
 - Neon PostgreSQL + Drizzle ORM (`drizzle-orm`, `@neondatabase/serverless`, `pg`)
 - MCP: `@modelcontextprotocol/server` v2 + `mcp-handler` v2 + `zod` v4 (Streamable HTTP at `/mcp`, Bearer auth, no legacy SSE transport, no Redis)
-- Agent: deterministic tool-bound provider loop (`src/lib/agent/*`) over NVIDIA NIM -> Gemini -> Groq with bounded retries/fallback
+- Agent: deterministic tool-bound provider loop (`src/lib/agent/*`) over NVIDIA NIM (primary) -> Groq (fallback) -> Gemini (tertiary) with bounded TTFT-timeout/retry/fallback
 - UI: Tailwind CSS v4 + shadcn/ui + Vercel AI Elements (follow `DESIGN.md`)
 
 ## Architecture (concise)
@@ -36,7 +36,7 @@ cp .env.example .env.local
 # Fill DATABASE_URL, JWT_SECRET (>=32 random chars), and at least one provider key.
 # For Neon, append ?sslmode=verify-full to DATABASE_URL to silence the pg-connection-string 2.10+ SSL-mode warning.
 ```
-`.env.example` documents all variable names (no real secrets): `DATABASE_URL`, `JWT_SECRET`, `LLM_PROVIDER`, `NVIDIA_API_KEY`, `NVIDIA_MODEL`, `NVIDIA_ENABLE_THINKING`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `GROQ_API_KEY`, `GROQ_MODEL`, plus optional `EVAL_OUTPUT`, `EVAL_DELAY_MS`, `TRAPS_ONLY`, and `BASE_URL` (smoke check). Default provider order is NVIDIA -> Gemini -> Groq; set `LLM_PROVIDER=nvidia|gemini|groq` to force a primary.
+`.env.example` documents all variable names (no real secrets): `DATABASE_URL`, `JWT_SECRET`, `LLM_PROVIDER`, `NVIDIA_API_KEY`, `NVIDIA_MODEL`, `NVIDIA_ENABLE_THINKING`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `GROQ_API_KEY`, `GROQ_MODEL`, plus optional `EVAL_OUTPUT`, `EVAL_DELAY_MS`, `TRAPS_ONLY`, and `BASE_URL` (smoke check). Default provider order is NVIDIA -> Groq -> Gemini (recommended `LLM_PROVIDER=nvidia`, or leave unset for the same default); set `LLM_PROVIDER=nvidia|groq|gemini` to force a primary. Fallback triggers on 429, 404 model-not-found, 5xx, 15s TTFT timeout, or empty completion.
 
 3. Provision DB schema
 ```bash
@@ -133,7 +133,7 @@ All external clients connect to the same `/mcp` endpoint exposing the exact 8 to
 | M4 Confirmation safety | Done | Single-use cart-hashed `confirmation_id`, DB-clock TTL, `SELECT ... FOR UPDATE` |
 | M5 Frontend + API auth isolation | Done | User-data API routes require auth; no `dangerouslySetInnerHTML` in `src/` |
 | M6 IST/Open-Meteo weather context | Done | IST clock + Open-Meteo (CC BY 4.0), 3s timeout, 15m cache, graceful fallback |
-| G1 Agent tool loop + provider fallback | Done | Bounded fallback on 429 / 404-model / 5xx / empty completion; post-Run-4 429 retry cap = 10s/12s |
+| G1 Agent tool loop + provider fallback | Done | Default NVIDIA -> Groq fallback; bounded fallback on 429 / 404-model / 5xx / 15s TTFT timeout / empty completion; 429 retry cap = 10s/12s |
 | G2 Preference memory | Done | Recent order history injected into trusted context (`[USER_ORDER_HISTORY]`) |
 | G3 Live order tracker (SSE) | Done | `/api/orders/:id/stream` + UI `OrderTracker` on `place_order`; `text/event-stream`, `no-cache, no-transform`, `x-accel-buffering: no` |
 | Bonus: Hinglish | Done | Hinglish replies supported; deterministic allergen synonyms enforced (`moongfali` etc.) |
@@ -159,7 +159,7 @@ Run 4 fixed the `D0001` schema-example poisoning root cause that produced Run 3'
 - **Per-turn `verifiedDishIds` / `UNVERIFIED_DISH_ID` guard** in `src/app/api/chat/route.ts`: `add_to_cart` rejects dish IDs not grounded in the current turn's `get_menu`/`view_cart` results (or trusted live context) with a structured tool error and no cart mutation.
 - **Rule 13b** in `src/lib/agent/systemPrompt.ts`: cross-turn dish picking must re-fetch `get_menu` for the real `dishId` instead of guessing/reusing placeholder IDs.
 - **Schema-example removal** in `src/lib/agent/tools.ts`: removed the `D0001` example that the model imitated; raw `/mcp` schemas/fields are untouched.
-- **Transient 5xx retry**: single bounded retry for `502`/`503`/`504` in `src/lib/agent/providers.ts` (plus Groq empty-completion retry once with `max_completion_tokens=3200` without `reasoning_format`).
+- **Transient 5xx retry**: single bounded retry for `502`/`503`/`504` in `src/lib/agent/providers.ts` (plus Groq empty-completion retry once with `max_completion_tokens=3200` without `reasoning_format`). Later reliability hardening keeps the failover chain bounded with a 15s TTFT guard and defaults NVIDIA -> Groq -> Gemini (explicit `LLM_PROVIDER` override honored).
 
 **Trade-off:** persisted violations went **3 -> 0** (IDs 13, 20, 27 fixed) at the cost of **+1.58 avg tool calls/intent** (6.05 -> 7.63) and **~+8.7s median latency** (26,080 -> 34,739 ms; estimated cost remained ~$0.1065).
 
@@ -180,16 +180,23 @@ BASE_URL=<LIVE_URL> npx tsx scripts/smoke_check.ts
 Latest local result after the upgrade: **13/13 passed**, including `POST /api/eval/token`, `/mcp` `serverInfo.name=twiggy-genie`, exact 8 tool names, `maxPrice` 1–4 band, D2103 peanut block, Hinglish+`moongfali`, G2 preference memory, G3 SSE status/ping/abort, M6 IST/weather, voice safety, and M5 auth/no-`dangerouslySetInnerHTML`.
 
 ## AI Usage Log
-- **Runtime LLM provider chain:** NVIDIA NIM (`nvidia/nemotron-3.5-super-vl-120b-a12b`), Google Gemini (`gemini-2.5-flash`), and Groq (`openai/gpt-oss-120b`), default order NVIDIA -> Gemini -> Groq with bounded 429/5xx/model-not-found/empty-completion retries/fallback (`LLM_PROVIDER` can force a primary). Eval runs executed through this configured chain; Run 4's misses included one Groq 429.
+- **Runtime LLM provider chain:** NVIDIA NIM (`nvidia/nemotron-3.5-super-vl-120b-a12b`) primary, Groq (`openai/gpt-oss-120b`) fallback, and Google Gemini (`gemini-2.5-flash`) tertiary — default order NVIDIA -> Groq -> Gemini (`LLM_PROVIDER=nvidia` recommended, explicit override honored) with bounded 429/404-model/5xx/TTFT-timeout/empty-completion retries/fallback. Eval runs executed through this configured chain; Run 4's misses included one Groq 429.
 - **Build/review AI:** OpenCode coding agent on **DeepSeek V4.1 Flash 1214 Free** for this final pre-deploy hardening/security-upgrade/docs/verification pass; earlier implementation/eval iterations used AI coding assistant(s) under human review. All accepted decisions were verified against repo files, git history, DB state, and executable checks rather than assistant memory.
 - **Verification discipline:** TypeScript `tsc --noEmit`, production `next build`, deterministic `TRAPS_ONLY=1 npm run eval` (8/8), and local production `next start -p 3004` smoke check (13/13). Deterministic guardrails remain in backend TypeScript, never prompt-only; exact dataset IDs and the 8 MCP tool contract are unchanged; no dataset/grader weakening; secrets/env values were never printed or committed; failing intent IDs and trade-offs are reported honestly.
 
 ## Vercel + Neon Deploy Notes
-- **Deploy:** import the GitHub repo into Vercel, set env vars from `.env.example` (`DATABASE_URL` with `sslmode=verify-full`, `JWT_SECRET`, provider keys, optional `LLM_PROVIDER`), build with `npm run build`.
+- **Deploy:** import the GitHub repo into Vercel, set env vars from `.env.example` (`DATABASE_URL` with `sslmode=verify-full`, `JWT_SECRET`, provider keys, recommended `LLM_PROVIDER=nvidia`), build with `npm run build`.
 - **Runtime/streaming:** `src/app/api/chat/route.ts`, `src/app/api/orders/[id]/stream/route.ts`, and `src/app/mcp/route.ts` all use `runtime = "nodejs"` and set no low `maxDuration`. Vercel Fluid compute defaults to **300s** max duration on Hobby, which covers streaming/SSE (25s heartbeat) and MCP calls. SSE returns `content-type: text/event-stream; charset=utf-8`, `cache-control: no-cache, no-transform`, and `x-accel-buffering: no`.
 - **Neon:** apply `sql/001_post_schema_pg18.sql` after tables exist if on PG 18.7; set `sslmode=verify-full` on `DATABASE_URL` to silence the `pg-connection-string` 2.10+ warning (`prefer`/`require`/`verify-ca` are treated as aliases for `verify-full` until pg v9).
 - **WAF note (honest):** Vercel **Hobby does not have WAF System Bypass Rules**; those are Pro/Enterprise IP/CIDR-only. Do not rely on a Hobby WAF bypass — `/mcp` and `/api/*` are directly reachable with the contract auth.
 - **Post-deploy:** replace `<LIVE_URL>`, capture cropped MCP Inspector screenshot at `docs/mcp-inspector.png`, run `BASE_URL=<LIVE_URL> npx tsx scripts/smoke_check.ts`, and confirm `.env.local`/`.vercel` remain untracked (`.gitignore` excludes both).
+
+## V2 Roadmap
+> Not implemented in this v1 submission; listed for clarity and continuity.
+
+- **OTP auth (phone/email):** add `POST /api/auth/otp/request` to generate a 6-digit code stored only as a hash with a short TTL (e.g. 5 minutes), rate-limited per destination/IP; add `POST /api/auth/otp/verify` to check the hash with strict attempt limits before issuing the same HTTP-only JWT session cookie. Existing email/password auth, JWT cookies, and `POST /api/eval/token` remain unchanged.
+- **Group orders:** shared cart/split-bill flow (currently out of scope).
+- **Wallet payments:** wallet balance/transactions are not modeled today; the header Budget chip reflects only the real profile `defaultBudget`.
 
 ## Attribution
 - Weather data: Open-Meteo forecast API (CC BY 4.0) — https://open-meteo.com/

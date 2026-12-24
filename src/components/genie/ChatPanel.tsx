@@ -1,11 +1,29 @@
 "use client";
 
 import * as React from "react";
-import { Mic, MicOff, RotateCcw, Send, Sparkles, Square, Volume2, VolumeX } from "lucide-react";
+import {
+  Clock,
+  Flame,
+  Mic,
+  MicOff,
+  RotateCcw,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { Button, Card, Input } from "@/components/ui/primitives";
-import { ToolTracePill } from "./ToolTrace";
+import { DishRecommendationCard, ToolTraceGroup } from "./ToolTrace";
 import { OrderTracker } from "./OrderTracker";
-import type { ChatMessage, ChatToolTrace } from "@/lib/client-types";
+import type {
+  ChatMessage,
+  ChatToolTrace,
+  DishRecommendation,
+  OrderCancelledInfo,
+  PriorTurnHint,
+} from "@/lib/client-types";
 
 const TOOL_PHASES: Record<string, string> = {
   search_restaurants: "Searching restaurants…",
@@ -15,16 +33,20 @@ const TOOL_PHASES: Record<string, string> = {
   preview_order: "Preparing your preview…",
   place_order: "Placing your order…",
   track_order: "Tracking your order…",
-  cancel_order: "Cancelling your order…",
+  cancel_order: "Cancelling...",
 };
 
-/** Safe lightweight Markdown: **bold**, `code`, and bullet lists — React elements only. */
+const INLINE_TOKEN_RE =
+  /(\*\*[^*]+\*\*|`[^`]+`|\bETA\s+\d+\s*(?:min|mins|minutes?)\b|\b\d+\s*(?:min|mins|minutes?)\s+ETA\b|\bspice\s+level\s+[1-5]\b|₹[\d,]+(?:\.\d+)?)/gi;
+
+/** Safe lightweight Markdown + inline chips: **bold**, `code`, price, spice, ETA. */
 function renderInline(text: string): React.ReactNode[] {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const parts = text.split(INLINE_TOKEN_RE);
   return parts.map((part, i) => {
+    if (!part) return null;
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
       return (
-        <strong key={i} className="font-semibold text-[var(--color-text-primary)]">
+        <strong key={i} className="font-display font-semibold text-[var(--color-text-primary)]">
           {part.slice(2, -2)}
         </strong>
       );
@@ -33,10 +55,42 @@ function renderInline(text: string): React.ReactNode[] {
       return (
         <code
           key={i}
-          className="rounded bg-[var(--color-bg-subtle)] px-1 py-0.5 font-mono text-[0.85em]"
+          className="rounded bg-[var(--color-bg-subtle)] px-1 py-0.5 font-mono text-[0.85em] text-[var(--color-text-primary)]"
         >
           {part.slice(1, -1)}
         </code>
+      );
+    }
+    if (part.startsWith("₹")) {
+      return (
+        <span
+          key={i}
+          className="mx-0.5 inline-flex items-center rounded-full bg-[var(--color-bg-accent-tint)] px-1.5 py-0.5 align-baseline font-mono text-[0.82em] font-semibold tabular-nums text-[var(--color-brand-text)]"
+        >
+          {part}
+        </span>
+      );
+    }
+    if (/^(?:ETA\s+\d+|\d+\s*(?:min|mins|minutes?)\s+ETA)/i.test(part)) {
+      return (
+        <span
+          key={i}
+          className="mx-0.5 inline-flex items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2 py-0.5 align-baseline font-mono text-[0.78em] tabular-nums text-[var(--color-text-secondary)]"
+        >
+          <Clock size={10} aria-hidden="true" />
+          {part}
+        </span>
+      );
+    }
+    if (/^spice\s+level\s+[1-5]$/i.test(part)) {
+      return (
+        <span
+          key={i}
+          className="mx-0.5 inline-flex items-center gap-1 rounded-full bg-[var(--color-warn-bg)] px-2 py-0.5 align-baseline text-[0.78em] font-medium text-[var(--color-warn-text)]"
+        >
+          <Flame size={10} aria-hidden="true" />
+          {part}
+        </span>
       );
     }
     return <React.Fragment key={i}>{part}</React.Fragment>;
@@ -53,9 +107,14 @@ function renderMarkdown(content: string): React.ReactNode {
     const items = bullets;
     bullets = [];
     blocks.push(
-      <ul key={`ul-${blocks.length}`} className="list-disc space-y-1 pl-5">
+      <ul
+        key={`ul-${blocks.length}`}
+        className="list-disc space-y-1.5 pl-4 marker:text-[var(--color-brand-primary)]"
+      >
         {items.map((line, i) => (
-          <li key={i}>{renderInline(line)}</li>
+          <li key={i} className="pl-0.5 leading-relaxed">
+            {renderInline(line)}
+          </li>
         ))}
       </ul>
     );
@@ -65,7 +124,7 @@ function renderMarkdown(content: string): React.ReactNode {
     const lines = paragraph;
     paragraph = [];
     blocks.push(
-      <p key={`p-${blocks.length}`} className="whitespace-pre-wrap">
+      <p key={`p-${blocks.length}`} className="whitespace-pre-wrap leading-relaxed">
         {renderInline(lines.join("\n"))}
       </p>
     );
@@ -83,22 +142,119 @@ function renderMarkdown(content: string): React.ReactNode {
   }
   flushBullets();
   flushParagraph();
-  return <div className="space-y-1.5">{blocks}</div>;
+  return <div className="space-y-2">{blocks}</div>;
 }
 
-export function ChatPanel({
-  messages,
-  setMessages,
-  streaming,
-  setStreaming,
-  onToolComplete,
-}: {
-  messages: ChatMessage[];
-  setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
-  streaming: boolean;
-  setStreaming: React.Dispatch<React.SetStateAction<boolean>>;
-  onToolComplete: (trace: ChatToolTrace) => void;
-}) {
+function cleanContextText(value: unknown, maxChars = 80): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/<\/?untrusted_catalog_text>/gi, " ")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxChars);
+}
+
+/** Extract prior-turn menu context from the last completed assistant traces. */
+function buildPriorTurnHint(list: ChatMessage[]): PriorTurnHint | undefined {
+  let assistantIdx = -1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (
+      m.role === "assistant" &&
+      m.content.trim() &&
+      (m.status === undefined || m.status === "done")
+    ) {
+      assistantIdx = i;
+      break;
+    }
+  }
+  if (assistantIdx < 0) return undefined;
+  const message = list[assistantIdx];
+  let restaurantId: string | undefined;
+  let restaurantName: string | undefined;
+  const dishNames: string[] = [];
+  const traces = message.traces ?? [];
+  for (let i = traces.length - 1; i >= 0; i--) {
+    const trace = traces[i];
+    if (trace.name !== "get_menu" || trace.isError) continue;
+    const ctx = trace.context;
+    if (ctx?.restaurantId) {
+      restaurantId = ctx.restaurantId;
+      restaurantName = cleanContextText(ctx.restaurantName);
+      for (const name of ctx.dishNames ?? []) {
+        const cleaned = cleanContextText(name);
+        if (cleaned) dishNames.push(cleaned);
+      }
+      break;
+    }
+    const fromArgs = /restaurantId="([^"]+)"/.exec(trace.argsSummary)?.[1];
+    if (fromArgs) {
+      restaurantId = fromArgs;
+      break;
+    }
+  }
+  if (!restaurantId) return undefined;
+  return {
+    restaurantId,
+    ...(restaurantName ? { restaurantName } : {}),
+    dishNames: [...new Set(dishNames)].slice(0, 30),
+    assistantText: message.content.trim().slice(0, 600),
+  };
+}
+
+/** Latest verified get_menu safe recommendations for a completed assistant turn. */
+function recommendationsForMessage(
+  m: ChatMessage
+): { items: DishRecommendation[]; restaurantName?: string } | null {
+  const traces = m.traces ?? [];
+  for (let i = traces.length - 1; i >= 0; i--) {
+    const trace = traces[i];
+    if (trace.name !== "get_menu" || trace.isError) continue;
+    const recs = trace.recommendations ?? [];
+    if (!recs.length) continue;
+    const text = m.content.toLowerCase();
+    const ranked = recs
+      .map((dish, idx) => ({
+        dish,
+        idx,
+        mentioned: text.includes(dish.name.toLowerCase()) ? 1 : 0,
+      }))
+      .sort((a, b) => b.mentioned - a.mentioned || a.idx - b.idx)
+      .slice(0, 3)
+      .map((x) => x.dish);
+    return { items: ranked, restaurantName: trace.context?.restaurantName };
+  }
+  return null;
+}
+
+export type ChatPanelHandle = {
+  sendMessage: (text: string) => void;
+};
+
+export const ChatPanel = React.forwardRef<
+  ChatPanelHandle,
+  {
+    messages: ChatMessage[];
+    setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
+    streaming: boolean;
+    setStreaming: React.Dispatch<React.SetStateAction<boolean>>;
+    onToolComplete: (trace: ChatToolTrace) => void;
+    onOrderCancelled?: (info: OrderCancelledInfo) => void;
+    profileAllergens?: string[];
+  }
+>(function ChatPanel(
+  {
+    messages,
+    setMessages,
+    streaming,
+    setStreaming,
+    onToolComplete,
+    onOrderCancelled,
+    profileAllergens = [],
+  },
+  ref
+) {
   const [draft, setDraft] = React.useState("");
   const [listening, setListening] = React.useState(false);
   const [speakReplies, setSpeakReplies] = React.useState(false);
@@ -106,17 +262,30 @@ export function ChatPanel({
   const [ttsSupported, setTtsSupported] = React.useState(false);
   const [phase, setPhase] = React.useState<string | null>(null);
 
+  type ActiveRun = {
+    token: number;
+    assistantId: string;
+    controller: AbortController;
+    /** Cancel any scheduled flush, mark the run superseded, and return buffered text. */
+    takePending: () => string;
+  };
+
   const recognitionRef = React.useRef<any>(null);
   const bottomRef = React.useRef<HTMLDivElement | null>(null);
   const nearBottomRef = React.useRef(true);
   const messagesRef = React.useRef(messages);
-  const inFlightRef = React.useRef(false);
-  const abortRef = React.useRef<AbortController | null>(null);
+  const activeRunRef = React.useRef<ActiveRun | null>(null);
+  const runSeqRef = React.useRef(0);
   const mountedRef = React.useRef(true);
-  const textBufferRef = React.useRef("");
-  const rafRef = React.useRef<number | null>(null);
-  const rafUsesTimeoutRef = React.useRef(false);
-  const activeAssistantIdRef = React.useRef<string | null>(null);
+  const sendRef = React.useRef<(text: string) => void>(() => {});
+
+  React.useImperativeHandle(
+    ref,
+    () => ({
+      sendMessage: (text: string) => sendRef.current(text),
+    }),
+    []
+  );
 
   React.useEffect(() => {
     messagesRef.current = messages;
@@ -133,48 +302,6 @@ export function ChatPanel({
     [setMessages]
   );
 
-  function cancelScheduledFlush() {
-    if (rafRef.current != null) {
-      if (rafUsesTimeoutRef.current) window.clearTimeout(rafRef.current);
-      else window.cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-  }
-
-  function flushBufferedText(assistantId: string) {
-    cancelScheduledFlush();
-    const pending = textBufferRef.current;
-    textBufferRef.current = "";
-    if (!pending || !mountedRef.current) return;
-    applyMessages((prev) =>
-      prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + pending } : m))
-    );
-  }
-
-  function scheduleBufferedText(assistantId: string, chunk: string) {
-    if (!chunk) return;
-    activeAssistantIdRef.current = assistantId;
-    textBufferRef.current += chunk;
-    if (rafRef.current != null) return;
-    const flush = () => {
-      rafRef.current = null;
-      const pending = textBufferRef.current;
-      textBufferRef.current = "";
-      const targetId = activeAssistantIdRef.current;
-      if (!pending || !targetId || !mountedRef.current) return;
-      applyMessages((prev) =>
-        prev.map((m) => (m.id === targetId ? { ...m, content: m.content + pending } : m))
-      );
-    };
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      rafUsesTimeoutRef.current = false;
-      rafRef.current = window.requestAnimationFrame(flush);
-    } else {
-      rafUsesTimeoutRef.current = true;
-      rafRef.current = window.setTimeout(flush, 16);
-    }
-  }
-
   function toRequestHistory(list: ChatMessage[]) {
     return list
       .filter((m) => {
@@ -189,10 +316,11 @@ export function ChatPanel({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      abortRef.current?.abort();
-      cancelScheduledFlush();
+      const active = activeRunRef.current;
+      activeRunRef.current = null;
+      active?.takePending();
+      active?.controller.abort();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   React.useEffect(() => {
@@ -223,33 +351,85 @@ export function ChatPanel({
 
   async function runTurn(
     requestMessages: Array<{ role: "user" | "assistant"; content: string }>,
-    assistantId: string
+    assistantId: string,
+    priorTurn?: PriorTurnHint
   ) {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
+    const token = ++runSeqRef.current;
+    const controller = new AbortController();
     setStreaming(true);
     setPhase("Thinking…");
-    const controller = new AbortController();
-    abortRef.current = controller;
+
     let sawDone = false;
     let streamError: string | null = null;
     let sawText = false;
+    let disposed = false;
+    let pendingText = "";
+    let rafId: number | null = null;
+    let rafUsesTimeout = false;
+
+    const isCurrent = () => activeRunRef.current?.token === token;
+
+    const cancelScheduled = () => {
+      if (rafId != null) {
+        if (rafUsesTimeout) window.clearTimeout(rafId);
+        else window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
 
     const patchAssistant = (patch: Partial<ChatMessage>) => {
-      if (!mountedRef.current) return;
+      if (disposed || !isCurrent() || !mountedRef.current) return;
       applyMessages((prev) =>
         prev.map((m) => (m.id === assistantId ? { ...m, ...patch } : m))
       );
     };
 
+    const flushNow = () => {
+      cancelScheduled();
+      const pending = pendingText;
+      pendingText = "";
+      if (!pending || disposed || !mountedRef.current) return;
+      applyMessages((prev) =>
+        prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + pending } : m))
+      );
+    };
+
+    const scheduleText = (chunk: string) => {
+      if (!chunk || disposed) return;
+      pendingText += chunk;
+      if (rafId != null) return;
+      const flush = () => {
+        rafId = null;
+        if (disposed) return;
+        flushNow();
+      };
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        rafUsesTimeout = false;
+        rafId = window.requestAnimationFrame(flush);
+      } else {
+        rafUsesTimeout = true;
+        rafId = window.setTimeout(flush, 16);
+      }
+    };
+
+    const takePending = () => {
+      cancelScheduled();
+      disposed = true;
+      const pending = pendingText;
+      pendingText = "";
+      return pending;
+    };
+
+    activeRunRef.current = { token, assistantId, controller, takePending };
+
     const applyEvent = (event: any) => {
-      if (!event || typeof event !== "object") return;
+      if (disposed || !isCurrent() || !event || typeof event !== "object") return;
       if (event.type === "text" && typeof event.text === "string" && event.text) {
         if (!sawText) {
           sawText = true;
           setPhase("Writing reply…");
         }
-        scheduleBufferedText(assistantId, event.text);
+        scheduleText(event.text);
       } else if (event.type === "tool_trace") {
         const trace = event as ChatToolTrace;
         applyMessages((prev) =>
@@ -277,18 +457,22 @@ export function ChatPanel({
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ messages: requestMessages }),
+        body: JSON.stringify({
+          messages: requestMessages,
+          ...(priorTurn ? { priorTurn } : {}),
+        }),
         signal: controller.signal,
       });
+      if (disposed) return;
 
       if (!res.ok) {
         const data = await res.json().catch(() => ({} as any));
+        if (disposed) return;
+        flushNow();
         if (controller.signal.aborted) {
-          flushBufferedText(assistantId);
-          patchAssistant({ status: "stopped" });
+          patchAssistant({ status: "stopped", error: undefined });
           return;
         }
-        flushBufferedText(assistantId);
         patchAssistant({
           status: "error",
           error: data.message || "Chat is unavailable.",
@@ -335,14 +519,16 @@ export function ChatPanel({
         }
       };
 
-      while (!stopReading) {
+      while (!stopReading && !disposed) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (disposed) return;
         if (value) {
           buffer += decoder.decode(value, { stream: true });
           drainFrames(false);
         }
       }
+      if (disposed) return;
       if (!stopReading) {
         // Flush any trailing multi-byte UTF-8 sequence and final unterminated frame.
         buffer += decoder.decode();
@@ -350,10 +536,11 @@ export function ChatPanel({
       } else {
         void reader.cancel().catch(() => {});
       }
+      if (disposed) return;
 
-      flushBufferedText(assistantId);
+      flushNow();
       if (controller.signal.aborted) {
-        patchAssistant({ status: "stopped" });
+        patchAssistant({ status: "stopped", error: undefined });
         return;
       }
       if (streamError) {
@@ -369,9 +556,10 @@ export function ChatPanel({
       }
       patchAssistant({ status: "done", error: undefined });
     } catch (err) {
-      flushBufferedText(assistantId);
+      if (disposed) return;
+      flushNow();
       if (controller.signal.aborted) {
-        patchAssistant({ status: "stopped" });
+        patchAssistant({ status: "stopped", error: undefined });
         return;
       }
       const message =
@@ -380,21 +568,47 @@ export function ChatPanel({
           : "Connection to Genie was interrupted.";
       patchAssistant({ status: "interrupted", error: message });
     } finally {
-      flushBufferedText(assistantId);
-      if (abortRef.current === controller) abortRef.current = null;
-      activeAssistantIdRef.current = null;
-      inFlightRef.current = false;
-      if (mountedRef.current) {
-        setStreaming(false);
-        setPhase(null);
+      if (!disposed) flushNow();
+      if (activeRunRef.current?.token === token) {
+        activeRunRef.current = null;
+        if (mountedRef.current) {
+          setStreaming(false);
+          setPhase(null);
+        }
       }
     }
   }
 
   function send(text: string) {
     const trimmed = text.trim();
-    if (!trimmed || inFlightRef.current) return;
-    const base = messagesRef.current;
+    if (!trimmed) return;
+
+    // Intentionally supersede any in-flight turn: finalize its bubble cleanly
+    // (drop if empty, keep partial text as stopped without an error banner).
+    const old = activeRunRef.current;
+    let pending = "";
+    if (old) {
+      activeRunRef.current = null;
+      pending = old.takePending();
+      old.controller.abort();
+    }
+
+    let base = messagesRef.current;
+    if (old) {
+      const cleaned: ChatMessage[] = [];
+      for (const m of base) {
+        if (m.id === old.assistantId) {
+          const content = m.content + pending;
+          if (!content.trim()) continue;
+          cleaned.push({ ...m, content, status: "stopped", error: undefined });
+        } else {
+          cleaned.push(m);
+        }
+      }
+      base = cleaned;
+    }
+
+    const priorTurn = buildPriorTurnHint(base);
     const userMsg: ChatMessage = { id: crypto.randomUUID(), role: "user", content: trimmed };
     const assistantId = crypto.randomUUID();
     const assistantMsg: ChatMessage = {
@@ -409,18 +623,40 @@ export function ChatPanel({
     nearBottomRef.current = true;
     const next = [...base, userMsg, assistantMsg];
     messagesRef.current = next;
-    setMessages(next);
-    void runTurn(requestMessages, assistantId);
+    setMessages((prev) => {
+      const latestBase = old
+        ? prev.reduce<ChatMessage[]>((acc, m) => {
+            if (m.id === old.assistantId) {
+              const content = m.content + pending;
+              if (content.trim()) {
+                acc.push({ ...m, content, status: "stopped", error: undefined });
+              }
+            } else {
+              acc.push(m);
+            }
+            return acc;
+          }, [])
+        : prev;
+      const outgoing = [...latestBase, userMsg, assistantMsg];
+      messagesRef.current = outgoing;
+      return outgoing;
+    });
+    void runTurn(requestMessages, assistantId, priorTurn);
   }
 
+  React.useEffect(() => {
+    sendRef.current = send;
+  });
+
   function stopStreaming() {
-    if (!inFlightRef.current) return;
-    abortRef.current?.abort();
+    const active = activeRunRef.current;
+    if (!active) return;
+    active.controller.abort();
     setPhase("Stopping…");
   }
 
   function retryLast() {
-    if (inFlightRef.current) return;
+    if (activeRunRef.current) return;
     const list = messagesRef.current;
     let assistantIdx = -1;
     for (let i = list.length - 1; i >= 0; i--) {
@@ -442,6 +678,7 @@ export function ChatPanel({
     if (userIdx < 0) return;
     const requestMessages = toRequestHistory(list.slice(0, userIdx + 1));
     if (!requestMessages.length) return;
+    const priorTurn = buildPriorTurnHint(list.slice(0, userIdx));
     const assistantId = crypto.randomUUID();
     const assistantMsg: ChatMessage = {
       id: assistantId,
@@ -454,7 +691,7 @@ export function ChatPanel({
     messagesRef.current = next;
     setMessages(next);
     nearBottomRef.current = true;
-    void runTurn(requestMessages, assistantId);
+    void runTurn(requestMessages, assistantId, priorTurn);
   }
 
   function handleScroll(e: React.UIEvent<HTMLDivElement>) {
@@ -532,29 +769,57 @@ export function ChatPanel({
   }
 
   return (
-    <Card className="flex h-full min-h-[520px] flex-col overflow-hidden" aria-busy={streaming}>
-      <div className="flex items-center gap-2 border-b border-[var(--color-border-subtle)] px-5 py-3">
-        <Sparkles size={16} className="text-[var(--color-brand-primary)]" />
-        <span className="font-display text-sm font-semibold text-[var(--color-text-primary)]">Genie</span>
+    <Card
+      className="flex h-full min-h-[520px] flex-col overflow-hidden shadow-[0_1px_2px_rgba(28,25,23,0.04),0_18px_44px_-32px_rgba(28,25,23,0.28)]"
+      aria-busy={streaming}
+    >
+      <div className="flex items-center gap-2.5 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-5 py-3">
         <span
-          className="ml-auto text-xs text-[var(--color-text-muted)]"
+          className="flex h-7 w-7 items-center justify-center rounded-[9px] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)]"
+          aria-hidden="true"
+        >
+          <Sparkles size={14} />
+        </span>
+        <span className="font-display text-sm font-semibold tracking-tight text-[var(--color-text-primary)]">
+          Genie
+        </span>
+        <span
+          className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-muted)]"
           aria-live="polite"
         >
-          {streaming ? phase ?? "Working…" : "Diet & allergen guarded"}
+          {streaming ? (
+            <>
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-[var(--color-brand-primary)] animate-pulse motion-reduce:animate-none"
+                aria-hidden="true"
+              />
+              {phase ?? "Working…"}
+            </>
+          ) : (
+            <>
+              <ShieldCheck size={12} className="text-[var(--color-veg-green)]" aria-hidden="true" />
+              Diet &amp; allergen guarded
+            </>
+          )}
         </span>
       </div>
 
       <div
-        className="flex-1 space-y-5 overflow-y-auto px-5 py-5"
+        className="flex-1 space-y-5 overflow-y-auto bg-[var(--color-bg-surface)] px-4 py-5 sm:px-5"
         onScroll={handleScroll}
       >
         {messages.length === 0 ? (
-          <div className="mx-auto max-w-[640px] pt-8">
-            <h2 className="font-display text-2xl font-semibold text-[var(--color-text-primary)]">
+          <div className="mx-auto max-w-[640px] pt-6 sm:pt-8">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-veg-tint)] bg-[var(--color-veg-tint)] px-2.5 py-1 text-[11px] font-semibold text-[var(--color-veg-green)]">
+              <ShieldCheck size={12} aria-hidden="true" />
+              Safe by default
+            </span>
+            <h2 className="mt-3 font-display text-2xl font-semibold tracking-tight text-[var(--color-text-primary)] sm:text-[28px]">
               What are you craving?
             </h2>
-            <p className="mt-2 text-sm text-[var(--color-text-secondary)]">
-              Tell me a cuisine, dish, spice level, budget, or ETA. I check your diet and allergens on every item. (Hinglish bhi chalega.)
+            <p className="mt-2 max-w-[52ch] text-sm leading-relaxed text-[var(--color-text-secondary)]">
+              Tell me a cuisine, dish, spice level, budget, or ETA. I check your diet and allergens
+              on every item. (Hinglish bhi chalega.)
             </p>
             <div className="mt-5 flex flex-wrap gap-2">
               {["Spicy veg under ₹400", "Light Jain lunch", "Order my usual", "Is weather ke liye kuch suggest karo"].map((s) => (
@@ -562,22 +827,38 @@ export function ChatPanel({
                   key={s}
                   variant="outline"
                   size="sm"
+                  className="bg-[var(--color-bg-surface)]"
                   onClick={() => send(s)}
-                  disabled={streaming}
                 >
                   {s}
                 </Button>
               ))}
             </div>
+            <div className="mt-7 grid gap-2 text-xs text-[var(--color-text-muted)] sm:grid-cols-3">
+              <div className="rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-3 py-2.5">
+                <span className="font-semibold text-[var(--color-text-secondary)]">Diet-aware</span>
+                <p className="mt-0.5 leading-relaxed">Veg, Jain, egg &amp; non-veg menus filtered live.</p>
+              </div>
+              <div className="rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-3 py-2.5">
+                <span className="font-semibold text-[var(--color-text-secondary)]">Allergen-checked</span>
+                <p className="mt-0.5 leading-relaxed">Hidden ingredient matches are blocked.</p>
+              </div>
+              <div className="rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-3 py-2.5">
+                <span className="font-semibold text-[var(--color-text-secondary)]">Cart preview</span>
+                <p className="mt-0.5 leading-relaxed">Review totals and ETA before placing.</p>
+              </div>
+            </div>
           </div>
         ) : (
           messages.map((m, idx) => {
             const isLast = idx === messages.length - 1;
+            const recs = m.role === "assistant" ? recommendationsForMessage(m) : null;
             const showStatus =
               m.role === "assistant" &&
               m.status !== undefined &&
               m.status !== "streaming" &&
-              m.status !== "done";
+              m.status !== "done" &&
+              !(m.status === "stopped" && !isLast);
             const statusTone =
               m.status === "error"
                 ? "border-[var(--color-guardrail-border)] bg-[var(--color-guardrail-bg)] text-[var(--color-guardrail-text)]"
@@ -585,25 +866,47 @@ export function ChatPanel({
                 ? "border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] text-[var(--color-warn-text)]"
                 : "border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] text-[var(--color-text-secondary)]";
             return (
-              <div key={m.id} className={m.role === "user" ? "flex justify-end" : "flex justify-start"}>
-                <div className={m.role === "user" ? "max-w-[85%]" : "w-full max-w-[640px]"}>
+              <div
+                key={m.id}
+                className={
+                  m.role === "user" ? "flex justify-end" : "flex items-start gap-2.5"
+                }
+              >
+                {m.role === "assistant" && (
+                  <span
+                    className="mt-0.5 hidden h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)] sm:flex"
+                    aria-hidden="true"
+                  >
+                    <Sparkles size={13} />
+                  </span>
+                )}
+                <div
+                  className={m.role === "user" ? "max-w-[85%]" : "min-w-0 w-full max-w-[640px]"}
+                >
                   {m.role === "user" ? (
                     m.content && (
-                      <div className="rounded-[var(--radius-card)] bg-[var(--color-bg-accent-tint)] px-4 py-3 text-sm leading-relaxed text-[var(--color-text-primary)]">
+                      <div className="rounded-[var(--radius-card)] border border-[var(--color-brand-primary)]/15 bg-[var(--color-bg-accent-tint)] px-4 py-2.5 text-sm leading-relaxed text-[var(--color-text-primary)] shadow-[0_1px_2px_rgba(28,25,23,0.03)]">
                         <span className="whitespace-pre-wrap">{m.content}</span>
                       </div>
                     )
                   ) : (
                     (m.content || m.status === "streaming") && (
-                      <div className="rounded-[var(--radius-card)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3 text-sm leading-relaxed text-[var(--color-text-primary)]">
+                      <div className="rounded-[var(--radius-card)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3 text-[0.9rem] leading-relaxed text-[var(--color-text-primary)] shadow-[0_1px_2px_rgba(28,25,23,0.03)]">
                         {m.content ? (
                           renderMarkdown(m.content)
                         ) : (
-                          <span className="text-[var(--color-text-muted)]">
-                            {phase ?? "Thinking…"}
-                          </span>
+                          <div className="flex items-center gap-2.5 py-0.5">
+                            <span className="flex items-center gap-1" aria-hidden="true">
+                              <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-brand-primary)] animate-pulse motion-reduce:animate-none" />
+                              <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-brand-primary)]/70 animate-pulse [animation-delay:120ms] motion-reduce:animate-none" />
+                              <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-brand-primary)]/45 animate-pulse [animation-delay:240ms] motion-reduce:animate-none" />
+                            </span>
+                            <span className="text-xs font-medium text-[var(--color-text-muted)]">
+                              {phase ?? "Thinking…"}
+                            </span>
+                          </div>
                         )}
-                        {m.status === "streaming" && (
+                        {m.status === "streaming" && m.content && (
                           <span
                             aria-hidden="true"
                             className="ml-0.5 inline-block h-4 w-1.5 translate-y-0.5 rounded-[1px] bg-[var(--color-brand-primary)] animate-pulse motion-reduce:animate-none"
@@ -612,13 +915,31 @@ export function ChatPanel({
                       </div>
                     )
                   )}
-                  {m.traces && m.traces.length > 0 && (
-                    <div className="mt-2 space-y-1.5">
-                      {m.traces.map((t, i) => (
-                        <ToolTracePill key={`${m.id}-${i}`} trace={t} />
-                      ))}
+                  {m.role === "assistant" && recs && recs.items.length > 0 && (
+                    <div className="mt-2.5">
+                      <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-[var(--color-text-muted)]">
+                        <ShieldCheck
+                          size={12}
+                          className="text-[var(--color-veg-green)]"
+                          aria-hidden="true"
+                        />
+                        Verified safe picks
+                        {recs.restaurantName ? ` from ${recs.restaurantName}` : ""}
+                      </p>
+                      <div className="grid gap-2">
+                        {recs.items.map((dish) => (
+                          <DishRecommendationCard
+                            key={`${dish.restaurantId}-${dish.id}`}
+                            dish={dish}
+                            profileAllergens={profileAllergens}
+                            disabled={streaming}
+                            onAdd={(name) => send(`Add ${name} to my cart`)}
+                          />
+                        ))}
+                      </div>
                     </div>
                   )}
+                  {m.traces && m.traces.length > 0 && <ToolTraceGroup traces={m.traces} />}
                   {showStatus && (
                     <div
                       role={m.status === "error" ? "alert" : "status"}
@@ -647,7 +968,10 @@ export function ChatPanel({
                   )}
                   {m.role === "assistant" && placedOrderIdForMessage(m) && (
                     <div className="mt-3">
-                      <OrderTracker orderId={placedOrderIdForMessage(m)!} />
+                      <OrderTracker
+                        orderId={placedOrderIdForMessage(m)!}
+                        onCancelled={onOrderCancelled}
+                      />
                     </div>
                   )}
                 </div>
@@ -663,61 +987,63 @@ export function ChatPanel({
           e.preventDefault();
           send(draft);
         }}
-        className="flex items-center gap-2 border-t border-[var(--color-border-subtle)] px-4 py-3"
+        className="border-t border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-3 py-3 sm:px-4"
       >
-        {speechSupported && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={toggleMic}
-            aria-label={listening ? "Stop voice input" : "Start voice input"}
-            disabled={streaming}
-          >
-            {listening ? <MicOff size={16} /> : <Mic size={16} />}
-          </Button>
-        )}
-        {ttsSupported && (
-          <Button
-            type="button"
-            variant={speakReplies ? "secondary" : "outline"}
-            size="sm"
-            onClick={() => setSpeakReplies((v) => !v)}
-            aria-label={speakReplies ? "Mute spoken replies" : "Speak replies"}
-            title={speakReplies ? "Mute replies" : "Speak replies"}
-          >
-            {speakReplies ? <Volume2 size={16} /> : <VolumeX size={16} />}
-          </Button>
-        )}
-        <Input
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder={
-            listening
-              ? "Listening…"
-              : "Ask Genie to find dishes, edit your cart, or preview an order… (Hinglish ok)"
-          }
-          aria-label="Message Genie"
-          disabled={streaming}
-        />
-        {streaming ? (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={stopStreaming}
-            aria-label="Stop generating"
-          >
-            <Square size={14} />
-            <span className="hidden sm:inline">Stop</span>
-          </Button>
-        ) : (
+        <div className="flex items-center gap-2">
+          {speechSupported && (
+            <Button
+              type="button"
+              variant={listening ? "secondary" : "outline"}
+              size="sm"
+              onClick={toggleMic}
+              aria-label={listening ? "Stop voice input" : "Start voice input"}
+            >
+              {listening ? <MicOff size={16} /> : <Mic size={16} />}
+            </Button>
+          )}
+          {ttsSupported && (
+            <Button
+              type="button"
+              variant={speakReplies ? "secondary" : "outline"}
+              size="sm"
+              onClick={() => setSpeakReplies((v) => !v)}
+              aria-label={speakReplies ? "Mute spoken replies" : "Speak replies"}
+              title={speakReplies ? "Mute replies" : "Speak replies"}
+            >
+              {speakReplies ? <Volume2 size={16} /> : <VolumeX size={16} />}
+            </Button>
+          )}
+          <Input
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder={
+              listening
+                ? "Listening…"
+                : streaming
+                ? "Type a follow-up — sending will stop the current reply"
+                : "Ask Genie to find dishes, edit your cart, or preview an order… (Hinglish ok)"
+            }
+            aria-label="Message Genie"
+            className="shadow-[0_1px_2px_rgba(28,25,23,0.03)]"
+          />
+          {streaming && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={stopStreaming}
+              aria-label="Stop generating"
+            >
+              <Square size={13} />
+              <span className="hidden sm:inline">Stop</span>
+            </Button>
+          )}
           <Button type="submit" disabled={!draft.trim()} aria-label="Send message">
-            <Send size={16} />
+            <Send size={15} />
             <span className="hidden sm:inline">Send</span>
           </Button>
-        )}
+        </div>
       </form>
     </Card>
   );
-}
+});

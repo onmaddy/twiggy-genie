@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" role="img" aria-label="Dessert illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFF6F0"/><stop offset=".55" stop-color="#F6D6C2"/><stop offset="1" stop-color="#DDA98C"/>
+    </linearGradient>
+    <linearGradient id="bowl" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#EFE1D4"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="180" fill="url(#bg)"/>
+  <circle cx="196" cy="34" r="30" fill="#FFF9F5" opacity=".65"/>
+  <ellipse cx="120" cy="148" rx="72" ry="12" fill="#7C2D12" opacity=".14"/>
+  <path d="M62 96h116c-4 30-24 48-58 48s-54-18-58-48z" fill="url(#bowl)"/>
+  <ellipse cx="120" cy="96" rx="58" ry="13" fill="#FFF7ED"/>
+  <ellipse cx="120" cy="94" rx="48" ry="9" fill="#F3D9B1"/>
+  <circle cx="98" cy="88" r="15" fill="#922C12"/>
+  <circle cx="98" cy="88" r="10" fill="#B45309"/>
+  <circle cx="142" cy="88" r="15" fill="#7C2D12"/>
+  <circle cx="142" cy="88" r="10" fill="#A16207"/>
+  <circle cx="120" cy="80" r="14" fill="#7C2D12"/>
+  <circle cx="120" cy="80" r="9" fill="#B45309"/>
+  <circle cx="116" cy="77" r="2.5" fill="#FDE68A"/>
+  <circle cx="136" cy="80" r="3" fill="#86EFAC"/>
+  <circle cx="104" cy="82" r="2.5" fill="#86EFAC"/>
+  <path d="M84 74c4-8 10-10 14-2" fill="none" stroke="#FFF7ED" stroke-width="3" stroke-linecap="round" opacity=".7"/>
+  <path d="M150 62c6-8 6-16 4-22 8 5 10 16 4 22-4 4-8 4-12 0z" fill="#15803D"/>
+</svg>

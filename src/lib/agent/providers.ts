@@ -683,7 +683,11 @@ class GeminiProvider implements ChatProvider {
 /* Provider chain                                                      */
 /* ------------------------------------------------------------------ */
 
-/** Ordered providers: LLM_PROVIDER honored first, else NVIDIA -> Gemini -> Groq. */
+/** Default primary order: NVIDIA primary -> Groq fallback -> Gemini tertiary.
+ *  Explicit LLM_PROVIDER overrides the primary and keeps this order for fallbacks. */
+const DEFAULT_PROVIDER_ORDER: ProviderLabel[] = ["nvidia", "groq", "gemini"];
+
+/** Ordered providers: LLM_PROVIDER honored first, else NVIDIA -> Groq -> Gemini. */
 export function getProviderChain(): ChatProvider[] {
   const factories: Record<ProviderLabel, (() => ChatProvider) | null> = {
     nvidia: (() => {
@@ -713,13 +717,13 @@ export function getProviderChain(): ChatProvider[] {
     }
     return [
       factories[preferred]!(),
-      ...(["nvidia", "gemini", "groq"] as ProviderLabel[])
+      ...DEFAULT_PROVIDER_ORDER
         .filter((l) => l !== preferred && factories[l])
         .map((l) => factories[l]!()),
     ];
   }
 
-  return (["nvidia", "gemini", "groq"] as ProviderLabel[])
+  return DEFAULT_PROVIDER_ORDER
     .filter((l) => factories[l])
     .map((l) => factories[l]!());
 }

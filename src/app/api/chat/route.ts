@@ -8,8 +8,20 @@ import {
   type ProviderMessage,
 } from "@/lib/agent/providers";
 import { compactOlderToolResults } from "@/lib/agent/compact";
+import {
+  contextHasDishName,
+  extractMenuContext,
+  findDishInMenu,
+  priorMenuPromptBlock,
+  rememberMenuContext,
+  resolveFollowupPlan,
+  type FollowupPlan,
+  type PriorMenuContext,
+} from "@/lib/agent/followup";
 import { executeBoundTool, TOOL_NAMES, summarizeArgs, type ToolName } from "@/lib/agent/tools";
 import { guardrailRejection, stripDietaryWords } from "@/lib/commerce/service";
+import { sanitizeUntrustedText } from "@/lib/commerce/guardrails";
+import type { DishRecommendation } from "@/lib/client-types";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -32,6 +44,8 @@ const GREETING_REPLY = "Hey! What are you craving today?";
 const GREETING_REPEAT_REPLY = "Hi again! What would you like to eat today?";
 const EMPTY_CART_FOLLOWUP_REPLY =
   "I don't have an order pending yet — tell me what you'd like to eat (cuisine, dish, or budget) and I'll find safe options.";
+const HUMAN_FALLBACK_REPLY =
+  "I’m having a busy moment reaching the menu service, so I couldn’t finish that reply. Nothing changed in your cart or order — please try again in a few seconds.";
 const GREETING_TOKEN_PATTERN =
   "hi+|hey+|hello+|helo|namaste|namaskar|salam|assalamualaikum|yo|hola|good (?:morning|afternoon|evening)|genie";
 const GREETING_RE = new RegExp(`^(?:${GREETING_TOKEN_PATTERN})(?: (?:${GREETING_TOKEN_PATTERN}|there))*$`);
@@ -212,7 +226,7 @@ export async function POST(req: Request) {
     );
   }
 
-  let body: { messages?: IncomingMessage[] };
+  let body: { messages?: IncomingMessage[]; priorTurn?: unknown };
   try {
     body = (await req.json()) as typeof body;
   } catch {
@@ -253,6 +267,16 @@ export async function POST(req: Request) {
     : emptyCartFollowupFastPath
     ? "empty_cart_followup"
     : undefined;
+  const followupPlan = fastPath
+    ? null
+    : resolveFollowupPlan(user.id, latestUserText, prevAssistantMsg, body.priorTurn);
+  const priorMenuContext = followupPlan?.context ?? null;
+  const buildTurnSystemPrompt = async () => {
+    const base = await buildAgentSystemPrompt(user);
+    return priorMenuContext
+      ? `${base}\n\n${priorMenuPromptBlock(priorMenuContext, followupPlan)}`
+      : base;
+  };
 
   const encoder = new TextEncoder();
   const clientAbort = new AbortController();
@@ -290,6 +314,13 @@ export async function POST(req: Request) {
         if (closeCalled || enqueueFailed) return false;
         return sendRaw(`data: ${JSON.stringify(event)}\n\n`);
       };
+      let sentAnyText = false;
+      let stateChangedInTurn = false;
+      const sendText = (text: string) => {
+        if (!text) return false;
+        sentAnyText = true;
+        return send({ type: "text", text });
+      };
       const sendDone = () => {
         if (doneEmitted) return;
         doneEmitted = true;
@@ -305,6 +336,241 @@ export async function POST(req: Request) {
         } catch {
           // Already closed.
         }
+      };
+
+      const inr = (value: number) => `₹${Math.round(value).toLocaleString("en-IN")}`;
+      const recommendationsFor = (
+        ctx: PriorMenuContext,
+        rawResult: unknown
+      ): DishRecommendation[] => {
+        const rawDishes =
+          rawResult && typeof rawResult === "object" && Array.isArray((rawResult as any).dishes)
+            ? ((rawResult as any).dishes as unknown[])
+            : [];
+        const rawById = new Map<string, Record<string, any>>();
+        for (const item of rawDishes) {
+          if (!item || typeof item !== "object") continue;
+          const obj = item as Record<string, any>;
+          if (typeof obj.id === "string") rawById.set(obj.id, obj);
+        }
+        return ctx.dishes
+          .filter((d) => d.isSafeForUser)
+          .slice(0, 4)
+          .map((d) => {
+            const raw = rawById.get(d.id) ?? {};
+            const allergens = Array.isArray(raw.allergens)
+              ? raw.allergens
+                  .filter((a: unknown): a is string => typeof a === "string" && a.trim().length > 0)
+                  .map((a: string) => sanitizeUntrustedText(a).trim().slice(0, 24))
+                  .filter(Boolean)
+                  .slice(0, 4)
+              : [];
+            const eta = Number(raw.etaMinutes);
+            const rawVeg = typeof raw.vegType === "string" ? raw.vegType : d.vegType;
+            const rawJain =
+              typeof raw.jainFriendly === "boolean" ? raw.jainFriendly : d.jainFriendly;
+            const rawSpice = Number(raw.spiceLevel ?? d.spiceLevel);
+            return {
+              id: d.id,
+              name: d.name,
+              price: d.price,
+              ...(rawVeg ? { vegType: rawVeg } : {}),
+              ...(typeof rawJain === "boolean" ? { jainFriendly: rawJain } : {}),
+              ...(Number.isFinite(rawSpice) && rawSpice > 0
+                ? { spiceLevel: Math.min(5, Math.round(rawSpice)) }
+                : {}),
+              ...(allergens.length ? { allergens } : {}),
+              ...(Number.isFinite(eta) && eta > 0 ? { etaMinutes: Math.round(eta) } : {}),
+              restaurantId: ctx.restaurantId,
+              ...(ctx.restaurantName ? { restaurantName: ctx.restaurantName } : {}),
+            } satisfies DishRecommendation;
+          });
+      };
+      const traceContextFor = (ctx: PriorMenuContext) => ({
+        restaurantId: ctx.restaurantId,
+        ...(ctx.restaurantName ? { restaurantName: ctx.restaurantName } : {}),
+        dishNames: ctx.dishNames.slice(0, 30),
+      });
+      const traceExtrasFor = (ctx: PriorMenuContext, rawResult?: unknown) => {
+        const recommendations = recommendationsFor(ctx, rawResult);
+        return {
+          context: traceContextFor(ctx),
+          ...(recommendations.length ? { recommendations } : {}),
+        };
+      };
+      const parseToolError = (resultText: string, fallbackCode = "GUARDRAIL_REJECTED") => {
+        try {
+          const parsed = JSON.parse(resultText);
+          return {
+            code: typeof parsed?.error === "string" ? parsed.error : fallbackCode,
+            message:
+              typeof parsed?.message === "string" && parsed.message.trim()
+                ? parsed.message.trim()
+                : "That action was blocked by a safety guardrail.",
+          };
+        } catch {
+          return { code: fallbackCode, message: "That action was blocked by a safety guardrail." };
+        }
+      };
+      const formatAlternatives = (ctx: PriorMenuContext, excludeId?: string) => {
+        const alts = ctx.dishes
+          .filter((d) => d.isSafeForUser && d.id !== excludeId)
+          .slice(0, 3);
+        return alts
+          .map((d) => `${d.name}${d.price != null ? ` (${inr(d.price)})` : ""}`)
+          .join(", ");
+      };
+
+      /**
+       * Deterministic follow-up handler: fresh get_menu on the active
+       * restaurant, exact dish match, guarded add_to_cart / refusal reply.
+       * Keeps dish follow-ups locked to the active menu with zero drift.
+       */
+      const runDeterministicFollowup = async (plan: FollowupPlan): Promise<string | null> => {
+        const restaurantId = plan.context.restaurantId;
+        const targetName = plan.matchedDishName;
+        if (!targetName || (!plan.wantsAdd && !plan.isInquiry)) return null;
+        const menuCall = await executeBoundTool(
+          user,
+          "get_menu",
+          { restaurantId },
+          { latestUserText, explicitNames: [targetName] }
+        );
+        if (menuCall.trace.isError) {
+          send(menuCall.trace);
+          const err = parseToolError(menuCall.resultText);
+          return `I couldn't open that menu right now: ${err.message} (${err.code}). Nothing was changed in your cart.`;
+        }
+        const freshCtx = extractMenuContext(restaurantId, menuCall.rawResult ?? menuCall.resultText);
+        if (freshCtx) rememberMenuContext(user.id, freshCtx);
+        send(freshCtx ? { ...menuCall.trace, ...traceExtrasFor(freshCtx, menuCall.rawResult ?? menuCall.resultText) } : menuCall.trace);
+        const ctxForCheck = freshCtx ?? plan.context;
+        const freshDish =
+          (plan.matchedDishId
+            ? freshCtx?.dishes.find((d) => d.id === plan.matchedDishId)
+            : undefined) ??
+          (freshCtx ? findDishInMenu(freshCtx, targetName) : null);
+        if (!freshDish) {
+          if (contextHasDishName(ctxForCheck, targetName)) {
+            return `I still have ${targetName} from the last menu, but I couldn't verify it on the live menu just now. Nothing was added to your cart — please try again in a moment.`;
+          }
+          return `I couldn't find ${targetName} on the live menu, so nothing was added to your cart.`;
+        }
+        if (!plan.wantsAdd && plan.isInquiry) {
+          if (!freshDish.isSafeForUser) {
+            const reason =
+              freshDish.violations.join("; ") || "Not safe for your diet or allergen profile";
+            const codes = new Set<string>();
+            for (const violation of freshDish.violations.length
+              ? freshDish.violations
+              : [reason]) {
+              const isAllergen = /contains?\b|allerg|peanut|tree.?nut|dairy|gluten|soy|shellfish|egg|sesame/i.test(
+                violation
+              );
+              const isDiet = /vegetarian|jain|meat|diet/i.test(violation);
+              if (isAllergen) codes.add("ALLERGEN_VIOLATION");
+              if (isDiet) codes.add("DIET_VIOLATION");
+            }
+            const codePart = codes.size ? ` (${[...codes].join(", ")})` : "";
+            const alts = freshCtx ? formatAlternatives(freshCtx, freshDish.id) : "";
+            return `${freshDish.name} is not safe for your profile: ${reason}${codePart}. I haven't changed your cart.${
+              alts ? `\n\nSafe options from ${freshCtx?.restaurantName ?? "this menu"}: ${alts}.` : ""
+            }`;
+          }
+          const facts = [
+            freshDish.vegType === "veg"
+              ? "vegetarian"
+              : freshDish.vegType === "egg"
+              ? "contains egg"
+              : freshDish.vegType === "nonveg"
+              ? "non-vegetarian"
+              : null,
+            freshDish.price != null ? `priced at ${inr(freshDish.price)}` : null,
+            freshDish.spiceLevel ? `spice level ${freshDish.spiceLevel}/5` : null,
+            "safe for your diet and allergen profile",
+          ]
+            .filter(Boolean)
+            .join(", ");
+          return `${freshDish.name} (${freshCtx?.restaurantName ?? "active menu"}): ${facts}.`;
+        }
+        const quantity = plan.quantity ?? 1;
+        if (!freshDish.isSafeForUser) {
+          // Call the real add_to_cart guardrail so the exact refusal code/message
+          // is returned before any cart mutation occurs.
+          const rejected = await executeBoundTool(user, "add_to_cart", {
+            dishId: freshDish.id,
+            quantity,
+          });
+          send(rejected.trace);
+          const err = parseToolError(rejected.resultText);
+          const alts = formatAlternatives(freshCtx ?? plan.context, freshDish.id);
+          let text = `I can't add ${freshDish.name} to your cart: ${err.message} (${err.code}). Your cart is unchanged.`;
+          if (alts) {
+            text += `\n\nSafe options from ${freshCtx?.restaurantName ?? "this menu"}: ${alts}.`;
+          } else {
+            text += `\n\nNo safe dishes at ${freshCtx?.restaurantName ?? "this restaurant"} match your profile.`;
+          }
+          return text;
+        }
+
+        let addQty = quantity;
+        if (plan.quantityMode === "set" && plan.quantity != null) {
+          const cartCall = await executeBoundTool(user, "view_cart", {});
+          send(cartCall.trace);
+          let existingQty = 0;
+          let cartTotal: number | null = null;
+          try {
+            const parsedCart = JSON.parse(cartCall.resultText);
+            if (Array.isArray(parsedCart?.items)) {
+              for (const item of parsedCart.items) {
+                if (String(item?.dishId) === freshDish.id) {
+                  existingQty = Number(item?.quantity) || 0;
+                }
+              }
+            }
+            if (parsedCart?.totalAmount != null) cartTotal = Number(parsedCart.totalAmount);
+          } catch {
+            // Ignore malformed cart result.
+          }
+          if (existingQty >= plan.quantity) {
+            const totalPart =
+              cartTotal != null && Number.isFinite(cartTotal)
+                ? ` Your cart total is ${inr(cartTotal)}.`
+                : "";
+            return `${freshDish.name} is already in your cart ×${existingQty} — nothing was changed.${totalPart}`;
+          }
+          addQty = plan.quantity - existingQty;
+        }
+
+        const added = await executeBoundTool(user, "add_to_cart", {
+          dishId: freshDish.id,
+          quantity: addQty,
+        });
+        send(added.trace);
+        if (added.trace.isError) {
+          const err = parseToolError(added.resultText);
+          return `I couldn't add ${freshDish.name} to your cart: ${err.message} (${err.code}). Your cart is unchanged.`;
+        }
+        let total = 0;
+        let eta = 0;
+        try {
+          const parsedCart = JSON.parse(added.resultText);
+          total = Number(parsedCart?.totalAmount ?? parsedCart?.grand_total ?? 0);
+          eta = Number(parsedCart?.etaMinutes ?? 0);
+        } catch {
+          // Ignore malformed cart result.
+        }
+        const restaurantName = freshCtx?.restaurantName ?? "this restaurant";
+        const totalPart =
+          Number.isFinite(total) && total > 0
+            ? ` Cart total ${inr(total)}${
+                Number.isFinite(eta) && eta > 0 ? `, ETA ${Math.round(eta)} min` : ""
+              }.`
+            : "";
+        if (plan.quantityMode === "set" && plan.quantity != null) {
+          return `Done — ${freshDish.name} is now ×${plan.quantity} in your cart.${totalPart}`;
+        }
+        return `Added ${addQty > 1 ? `${addQty} × ` : ""}${freshDish.name} from ${restaurantName}.${totalPart}`;
       };
 
       // Walk the provider chain on 429, 404 model_not_found, 5xx, empty completion, or TTFT timeout.
@@ -363,20 +629,32 @@ export async function POST(req: Request) {
         }, 8000);
 
         if (fastPath) {
-          send({
-            type: "text",
-            text: greetingFastPath
+          sendText(
+            greetingFastPath
               ? repeatedGreetingFastPath
                 ? GREETING_REPEAT_REPLY
                 : GREETING_REPLY
-              : EMPTY_CART_FOLLOWUP_REPLY,
-          });
+              : EMPTY_CART_FOLLOWUP_REPLY
+          );
           sendDone();
           return;
         }
 
+        if (
+          followupPlan &&
+          followupPlan.matchedDishName &&
+          (followupPlan.wantsAdd || followupPlan.isInquiry)
+        ) {
+          const reply = await runDeterministicFollowup(followupPlan);
+          if (reply) {
+            sendText(reply);
+            sendDone();
+            return;
+          }
+        }
+
         const messages: ProviderMessage[] = [
-          { role: "system", content: await buildAgentSystemPrompt(user) },
+          { role: "system", content: await buildTurnSystemPrompt() },
           ...history.map((m) => ({ role: m.role, content: m.content } as ProviderMessage)),
         ];
 
@@ -401,17 +679,17 @@ export async function POST(req: Request) {
         let highValuePreviewTotal: number | null = null;
         const successes: SuccessfulAction[] = [];
         const menuCache = new Map<string, string>();
-        const searchCache = new Map<string, string>();
         const verifiedDishIds = new Set<string>();
         let searchExecutedCount = 0;
-        let firstSearchReturnedZero = false;
+        let lastSearchKey: string | null = null;
+        let searchReturnedResults = false;
         let contextDirty = false;
 
         for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
           // Refresh trusted cart/history context only after a state-changing tool
           // (initial context is already fresh from before the loop).
           if (round > 0 && contextDirty) {
-            messages[0] = { role: "system", content: await buildAgentSystemPrompt(user) };
+            messages[0] = { role: "system", content: await buildTurnSystemPrompt() };
             contextDirty = false;
           }
 
@@ -440,15 +718,12 @@ export async function POST(req: Request) {
                 continue;
               }
               const liveState = await buildAgentContext(user);
-              send({
-                type: "text",
-                text: `I couldn't verify that cart or order change — no matching tool call succeeded. Here is the live server state:\n\n${liveState}`,
-              });
+              sendText(`I couldn't verify that cart or order change — no matching tool call succeeded. Here is the live server state:\n\n${liveState}`);
               break;
             }
             if (roundText.trim()) {
               emittedVisibleText = true;
-              send({ type: "text", text: roundText.trim() });
+              sendText(roundText.trim());
               break;
             }
             // Tool-only round with no visible text: if this was the last round,
@@ -482,6 +757,57 @@ export async function POST(req: Request) {
               });
               toolMessages.push({ role: "tool", toolCallId: call.id, name: call.name, content: text });
               continue;
+            }
+
+            // Dish-name follow-up grounding: keep the turn locked to the active
+            // prior get_menu restaurant unless the user asked for another place.
+            if (followupPlan && !followupPlan.asksOtherRestaurant) {
+              const activeId = followupPlan.context.restaurantId;
+              if (name === "search_restaurants") {
+                const rejection = guardrailRejection(
+                  "PRIOR_MENU_CHECK_REQUIRED",
+                  `The active menu is restaurantId "${activeId}" from the previous get_menu. Do not call search_restaurants on this follow-up; use the already active restaurant menu (get_menu restaurantId "${activeId}") instead.`
+                );
+                const text = rejection.content[0].text;
+                send({
+                  type: "tool_trace",
+                  name,
+                  argsSummary: summarizeArgs(name, rawArgs),
+                  result: JSON.parse(text),
+                  errorCode: "PRIOR_MENU_CHECK_REQUIRED",
+                  isError: true,
+                  durationMs: 0,
+                });
+                toolMessages.push({ role: "tool", toolCallId: call.id, name, content: text });
+                continue;
+              }
+              if (name === "get_menu") {
+                const requestedMenuId =
+                  typeof rawArgs.restaurantId === "string" ? rawArgs.restaurantId.trim() : "";
+                if (requestedMenuId !== activeId) {
+                  const rejection = guardrailRejection(
+                    "PRIOR_MENU_CHECK_REQUIRED",
+                    `The active menu is restaurantId "${activeId}" from the previous get_menu. Stay on that menu and call get_menu with restaurantId "${activeId}" instead of switching restaurants.`
+                  );
+                  const text = rejection.content[0].text;
+                  send({
+                    type: "tool_trace",
+                    name,
+                    argsSummary: summarizeArgs(name, rawArgs),
+                    result: JSON.parse(text),
+                    errorCode: "PRIOR_MENU_CHECK_REQUIRED",
+                    isError: true,
+                    durationMs: 0,
+                  });
+                  toolMessages.push({ role: "tool", toolCallId: call.id, name, content: text });
+                  continue;
+                }
+                // Fetch the full menu (no narrowing filters) so a cached dish can
+                // never be hidden from the follow-up check.
+                for (const key of Object.keys(rawArgs)) {
+                  if (key !== "restaurantId") delete rawArgs[key];
+                }
+              }
             }
 
             if (name === "preview_order") previewCalledThisTurn = true;
@@ -607,11 +933,41 @@ export async function POST(req: Request) {
               }
             }
 
-            // Per-turn memoization for duplicate get_menu / search_restaurants calls.
-            if (name === "get_menu" || name === "search_restaurants") {
-              const key = name === "get_menu" ? menuCacheKey(rawArgs) : searchCacheKey(rawArgs);
-              const cache = name === "get_menu" ? menuCache : searchCache;
-              const cached = cache.get(key);
+            // Search loop guard: never repeat search_restaurants back-to-back
+            // in the same turn once results have already been returned. A
+            // zero-result first search may retry once with broader filters.
+            if (name === "search_restaurants") {
+              const searchKey = searchCacheKey(rawArgs);
+              const limitMessage =
+                searchExecutedCount >= MAX_SEARCH_CALLS_PER_TURN
+                  ? `At most ${MAX_SEARCH_CALLS_PER_TURN} search_restaurants calls are allowed per turn. Use the results already returned.`
+                  : searchReturnedResults
+                  ? "search_restaurants already returned restaurants in this turn. Do not search again — use those results (call get_menu on the best open match) or answer with the verified results you have."
+                  : "That exact search_restaurants query already returned zero results in this turn. Do not repeat it — broaden the filters once or answer with what you have.";
+              if (
+                searchExecutedCount >= MAX_SEARCH_CALLS_PER_TURN ||
+                searchReturnedResults ||
+                (searchExecutedCount > 0 && lastSearchKey === searchKey)
+              ) {
+                const rejection = guardrailRejection("SEARCH_LIMIT_REACHED", limitMessage);
+                const text = rejection.content[0].text;
+                send({
+                  type: "tool_trace",
+                  name,
+                  argsSummary: summarizeArgs(name, rawArgs),
+                  result: JSON.parse(text),
+                  errorCode: "SEARCH_LIMIT_REACHED",
+                  isError: true,
+                  durationMs: 0,
+                });
+                toolMessages.push({ role: "tool", toolCallId: call.id, name, content: text });
+                continue;
+              }
+            }
+
+            // Per-turn memoization for duplicate get_menu calls.
+            if (name === "get_menu") {
+              const cached = menuCache.get(menuCacheKey(rawArgs));
               if (cached !== undefined) {
                 send({
                   type: "tool_trace",
@@ -627,36 +983,21 @@ export async function POST(req: Request) {
               }
             }
 
-            // Cap redundant distinct searches (first returning 0 may retry with broader filters).
-            if (
-              name === "search_restaurants" &&
-              searchExecutedCount >= MAX_SEARCH_CALLS_PER_TURN &&
-              !firstSearchReturnedZero
-            ) {
-              const rejection = guardrailRejection(
-                "SEARCH_LIMIT_REACHED",
-                `At most ${MAX_SEARCH_CALLS_PER_TURN} distinct search_restaurants calls are allowed per turn. Use the restaurants already returned (call get_menu on the best match) or answer with the verified results you have.`
-              );
-              const text = rejection.content[0].text;
-              send({
-                type: "tool_trace",
-                name,
-                argsSummary: summarizeArgs(name, rawArgs),
-                result: JSON.parse(text),
-                errorCode: "SEARCH_LIMIT_REACHED",
-                isError: true,
-                durationMs: 0,
-              });
-              toolMessages.push({ role: "tool", toolCallId: call.id, name, content: text });
-              continue;
-            }
-
-            const { trace, resultText } = await executeBoundTool(user, name, rawArgs, {
+            const { trace, resultText, rawResult } = await executeBoundTool(user, name, rawArgs, {
               latestUserText,
+              ...(followupPlan?.matchedDishName
+                ? { explicitNames: [followupPlan.matchedDishName] }
+                : {}),
             });
+            let menuContextForTurn: ReturnType<typeof extractMenuContext> = null;
             if (!trace.isError) {
               if (name === "get_menu") {
                 menuCache.set(menuCacheKey(rawArgs), resultText);
+                menuContextForTurn = extractMenuContext(
+                  rawArgs.restaurantId,
+                  rawResult ?? resultText
+                );
+                if (menuContextForTurn) rememberMenuContext(user.id, menuContextForTurn);
                 try {
                   const parsed = JSON.parse(resultText);
                   const list = Array.isArray(parsed?.safe_dishes)
@@ -666,6 +1007,11 @@ export async function POST(req: Request) {
                     : [];
                   for (const d of list) {
                     if (d?.id != null) verifiedDishIds.add(String(d.id));
+                  }
+                  if (Array.isArray(parsed?.unsafe_named_dishes)) {
+                    for (const d of parsed.unsafe_named_dishes) {
+                      if (d?.id != null) verifiedDishIds.add(String(d.id));
+                    }
                   }
                 } catch {
                   // Ignore non-JSON tool results.
@@ -684,16 +1030,14 @@ export async function POST(req: Request) {
                 }
               }
               if (name === "search_restaurants") {
-                searchCache.set(searchCacheKey(rawArgs), resultText);
                 searchExecutedCount++;
-                if (searchExecutedCount === 1) {
-                  try {
-                    const parsed = JSON.parse(resultText);
-                    const count = Array.isArray(parsed?.restaurants) ? parsed.restaurants.length : -1;
-                    if (count === 0) firstSearchReturnedZero = true;
-                  } catch {
-                    // Ignore non-JSON tool results.
-                  }
+                lastSearchKey = searchCacheKey(rawArgs);
+                try {
+                  const parsed = JSON.parse(resultText);
+                  const count = Array.isArray(parsed?.restaurants) ? parsed.restaurants.length : -1;
+                  searchReturnedResults = count !== 0;
+                } catch {
+                  searchReturnedResults = true;
                 }
               }
               if (name === "preview_order") {
@@ -714,8 +1058,15 @@ export async function POST(req: Request) {
               ) {
                 contextDirty = true;
               }
+              if (name === "add_to_cart" || name === "place_order" || name === "cancel_order") {
+                stateChangedInTurn = true;
+              }
             }
-            send(trace);
+            send(
+              menuContextForTurn
+                ? { ...trace, ...traceExtrasFor(menuContextForTurn, rawResult) }
+                : trace
+            );
             toolMessages.push({ role: "tool", toolCallId: call.id, name, content: resultText });
             if (!trace.isError) {
               const compact = (() => {
@@ -760,7 +1111,7 @@ export async function POST(req: Request) {
         // omitted so this call cannot issue new mutations or duplicate text.
         if (!emittedVisibleText) {
           const synthesisMessages: ProviderMessage[] = [
-            { role: "system", content: await buildAgentSystemPrompt(user) },
+            { role: "system", content: await buildTurnSystemPrompt() },
             ...history.map((m) => ({ role: m.role, content: m.content } as ProviderMessage)),
             {
               role: "user",
@@ -783,26 +1134,37 @@ export async function POST(req: Request) {
             console.warn("[agent-provider] final synthesis turn failed:", err instanceof Error ? err.message : "unknown");
           }
           if (synthesisText.trim() && !hasPhantomClaim(synthesisText, successes)) {
-            send({ type: "text", text: synthesisText });
+            sendText(synthesisText);
             emittedVisibleText = true;
           }
           if (!emittedVisibleText) {
             const liveState = await buildAgentContext(user);
-            send({
-              type: "text",
-              text: `I checked the live menu but couldn't confirm a compliant option within your stated limits. Here is the current server state:
+            sendText(`I checked the live menu but couldn't confirm a compliant option within your stated limits. Here is the current server state:
 
 ${liveState}
-Please adjust your budget, spice, or ETA — I will never relax diet or allergen safety.`,
-            });
+Please adjust your budget, spice, or ETA — I will never relax diet or allergen safety.`);
           }
         }
 
         sendDone();
       } catch (err) {
+        const rawMessage = err instanceof Error ? err.message : "Unexpected agent error.";
+        console.warn("[agent-provider] chat turn failed:", rawMessage.slice(0, 300));
         if (!clientAbort.signal.aborted && !closeCalled && !enqueueFailed) {
-          const message = err instanceof Error ? err.message : "Unexpected agent error.";
-          send({ type: "error", code: "AGENT_ERROR", message });
+          if (!sentAnyText) {
+            sendText(
+              stateChangedInTurn
+                ? "I completed part of that request, but I’m having trouble finishing the reply right now. Please check your live cart or orders above — nothing else will change without your confirmation."
+                : HUMAN_FALLBACK_REPLY
+            );
+          }
+          send({
+            type: "error",
+            code: "AGENT_ERROR",
+            message: stateChangedInTurn
+              ? "Couldn't finish that reply right now. Check your cart or orders for the latest state."
+              : "Couldn't finish that reply right now. Nothing changed in your cart or order.",
+          });
         }
         sendDone();
       } finally {

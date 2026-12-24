@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" role="img" aria-label="Kathi roll illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFF4E8"/><stop offset=".55" stop-color="#F0C9A4"/><stop offset="1" stop-color="#D4945D"/>
+    </linearGradient>
+    <linearGradient id="roll" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F4D9A4"/><stop offset="1" stop-color="#C98D3F"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="180" fill="url(#bg)"/>
+  <circle cx="194" cy="36" r="30" fill="#FFF9F1" opacity=".65"/>
+  <ellipse cx="120" cy="148" rx="78" ry="13" fill="#7C2D12" opacity=".15"/>
+  <ellipse cx="120" cy="132" rx="82" ry="22" fill="#FFFDF8"/>
+  <ellipse cx="120" cy="130" rx="70" ry="17" fill="none" stroke="#EADCC7" stroke-width="2"/>
+  <g transform="rotate(-24 120 96)">
+    <rect x="64" y="70" width="108" height="46" rx="23" fill="url(#roll)"/>
+    <ellipse cx="170" cy="93" rx="14" ry="22" fill="#7C2D12" opacity=".2"/>
+    <ellipse cx="170" cy="93" rx="11" ry="19" fill="#3F6212"/>
+    <circle cx="168" cy="86" r="3" fill="#FDE047"/>
+    <circle cx="173" cy="92" r="3" fill="#DC2626"/>
+    <circle cx="166" cy="98" r="3" fill="#FFF7ED"/>
+    <path d="M78 80c22-6 48-6 74 0M76 104c24 6 50 6 76 0" fill="none" stroke="#E8C98A" stroke-width="3" stroke-linecap="round" opacity=".7"/>
+  </g>
+  <rect x="58" y="114" width="40" height="22" rx="6" fill="#FFFDF8" opacity=".85" transform="rotate(-24 120 96)"/>
+  <circle cx="168" cy="112" r="4" fill="#15803D"/>
+  <circle cx="178" cy="120" r="3" fill="#FACC15"/>
+</svg>

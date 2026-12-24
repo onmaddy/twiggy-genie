@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" role="img" aria-label="Idli sambar illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F8FFF9"/><stop offset=".55" stop-color="#D8F0DC"/><stop offset="1" stop-color="#A8D8B4"/>
+    </linearGradient>
+    <radialGradient id="idli" cx=".4" cy=".3" r=".8">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#F1EADF"/>
+    </radialGradient>
+  </defs>
+  <rect width="240" height="180" fill="url(#bg)"/>
+  <circle cx="196" cy="34" r="30" fill="#FFFFFF" opacity=".55"/>
+  <ellipse cx="120" cy="146" rx="86" ry="15" fill="#14532D" opacity=".14"/>
+  <ellipse cx="120" cy="131" rx="86" ry="22" fill="#FFFDF8"/>
+  <ellipse cx="120" cy="129" rx="74" ry="17" fill="none" stroke="#E7DFD2" stroke-width="2"/>
+  <ellipse cx="94" cy="120" rx="30" ry="18" fill="url(#idli)"/>
+  <ellipse cx="94" cy="114" rx="24" ry="10" fill="#FFFFFF" opacity=".7"/>
+  <ellipse cx="142" cy="126" rx="28" ry="17" fill="url(#idli)"/>
+  <ellipse cx="142" cy="120" rx="22" ry="9" fill="#FFFFFF" opacity=".7"/>
+  <circle cx="170" cy="94" r="22" fill="#FFFDF8" stroke="#E7DFD2" stroke-width="2"/>
+  <circle cx="170" cy="94" r="15" fill="#D97706"/>
+  <circle cx="165" cy="90" r="3" fill="#15803D"/>
+  <circle cx="175" cy="97" r="2.5" fill="#FDE68A"/>
+  <circle cx="64" cy="92" r="18" fill="#FFFDF8" stroke="#E7DFD2" stroke-width="2"/>
+  <circle cx="64" cy="92" r="11" fill="#F8FAF5"/>
+  <circle cx="60" cy="89" r="2" fill="#15803D"/>
+  <path d="M104 62c-4-8 4-12 0-20M128 58c-4-8 4-12 0-20" fill="none" stroke="#15803D" stroke-width="3" stroke-linecap="round" opacity=".35"/>
+</svg>

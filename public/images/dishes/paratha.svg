@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" role="img" aria-label="Paratha and chole illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFF8E9"/><stop offset=".55" stop-color="#F2DBAF"/><stop offset="1" stop-color="#D8B370"/>
+    </linearGradient>
+    <radialGradient id="paratha" cx=".4" cy=".35" r=".8">
+      <stop offset="0" stop-color="#F7DDA8"/><stop offset=".65" stop-color="#DDA24C"/><stop offset="1" stop-color="#B06A1E"/>
+    </radialGradient>
+  </defs>
+  <rect width="240" height="180" fill="url(#bg)"/>
+  <circle cx="44" cy="34" r="28" fill="#FFFBF0" opacity=".65"/>
+  <ellipse cx="120" cy="148" rx="86" ry="14" fill="#7C4A0A" opacity=".15"/>
+  <ellipse cx="120" cy="132" rx="86" ry="22" fill="#FFFDF8"/>
+  <ellipse cx="120" cy="130" rx="74" ry="17" fill="none" stroke="#EADCC7" stroke-width="2"/>
+  <path d="M62 118c8-36 34-56 64-56 22 0 40 12 46 32-12 26-52 42-110 24z" fill="url(#paratha)"/>
+  <path d="M82 110c12-22 30-34 52-36M96 118c14-18 28-28 46-32" fill="none" stroke="#F8E3B0" stroke-width="4" stroke-linecap="round" opacity=".7"/>
+  <circle cx="78" cy="114" r="2.5" fill="#B45309"/>
+  <circle cx="120" cy="92" r="2.5" fill="#15803D"/>
+  <circle cx="164" cy="92" r="26" fill="#FFFDF8" stroke="#E7DFD2" stroke-width="2"/>
+  <circle cx="164" cy="92" r="19" fill="#7C2D12"/>
+  <circle cx="158" cy="86" r="4" fill="#E8B25E"/>
+  <circle cx="170" cy="94" r="4" fill="#E8B25E"/>
+  <circle cx="162" cy="98" r="3" fill="#15803D"/>
+  <path d="M100 52c-4-7 3-10 0-17M126 48c-4-7 3-10 0-17" fill="none" stroke="#9A6B1A" stroke-width="3" stroke-linecap="round" opacity=".4"/>
+</svg>

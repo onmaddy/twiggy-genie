@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" role="img" aria-label="Seafood illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#EEF9FB"/><stop offset=".55" stop-color="#C4E2E5"/><stop offset="1" stop-color="#8ABBC1"/>
+    </linearGradient>
+    <linearGradient id="curry" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F59E0B"/><stop offset="1" stop-color="#C2410C"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="180" fill="url(#bg)"/>
+  <circle cx="42" cy="34" r="28" fill="#F8FEFF" opacity=".65"/>
+  <ellipse cx="120" cy="148" rx="80" ry="13" fill="#164E63" opacity=".15"/>
+  <ellipse cx="120" cy="132" rx="82" ry="22" fill="#FFFDF8"/>
+  <ellipse cx="120" cy="130" rx="70" ry="17" fill="none" stroke="#EADCC7" stroke-width="2"/>
+  <path d="M70 96c0-18 18-30 50-30s50 12 50 30c0 15-20 26-50 26s-50-11-50-26z" fill="#FFFDF8" stroke="#E7DFD2" stroke-width="2"/>
+  <path d="M80 96c0-12 16-22 40-22s40 10 40 22c0 12-18 20-40 20s-40-8-40-20z" fill="url(#curry)"/>
+  <path d="M96 96c8-10 20-14 30-10M132 102c8-4 14-10 16-18" fill="none" stroke="#FDE68A" stroke-width="3" stroke-linecap="round" opacity=".8"/>
+  <path d="M104 86c8 6 8 16 0 22-8-6-8-16 0-22z" fill="#FFF7ED" stroke="#B45309" stroke-width="1.5"/>
+  <circle cx="120" cy="98" r="3" fill="#15803D"/>
+  <circle cx="142" cy="90" r="3" fill="#15803D"/>
+  <path d="M164 108a20 20 0 0 1 24 0 22 22 0 0 1-24 0z" fill="#FDE047" stroke="#CA8A04" stroke-width="1.5"/>
+  <path d="M158 108h36" stroke="#CA8A04" stroke-width="2" stroke-linecap="round"/>
+  <path d="M100 48c-4-7 3-10 0-17M126 44c-4-7 3-10 0-17" fill="none" stroke="#0E7490" stroke-width="3" stroke-linecap="round" opacity=".4"/>
+</svg>

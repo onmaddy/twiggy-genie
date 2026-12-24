@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" role="img" aria-label="Pani puri illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F4FBF3"/><stop offset=".55" stop-color="#CFE6C8"/><stop offset="1" stop-color="#9EC79B"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="180" fill="url(#bg)"/>
+  <circle cx="42" cy="36" r="28" fill="#F8FFF7" opacity=".65"/>
+  <ellipse cx="120" cy="148" rx="78" ry="13" fill="#14532D" opacity=".14"/>
+  <ellipse cx="120" cy="132" rx="82" ry="22" fill="#FFFDF8"/>
+  <ellipse cx="120" cy="130" rx="70" ry="17" fill="none" stroke="#EADCC7" stroke-width="2"/>
+  <circle cx="92" cy="110" r="24" fill="#E8B25E"/>
+  <circle cx="92" cy="106" r="16" fill="#F5D58B"/>
+  <ellipse cx="92" cy="104" rx="13" ry="9" fill="#65A30D"/>
+  <circle cx="138" cy="102" r="23" fill="#E0A24C"/>
+  <circle cx="138" cy="98" r="15" fill="#F5D58B"/>
+  <ellipse cx="138" cy="96" rx="12" ry="8" fill="#4D7C0F"/>
+  <circle cx="164" cy="132" r="18" fill="#E8B25E"/>
+  <ellipse cx="164" cy="128" rx="11" ry="8" fill="#65A30D"/>
+  <circle cx="66" cy="128" r="17" fill="#DFA046"/>
+  <ellipse cx="66" cy="124" rx="10" ry="7" fill="#4D7C0F"/>
+  <path d="M118 58c-4-8 4-12 0-20M140 54c-4-8 4-12 0-20" fill="none" stroke="#15803D" stroke-width="3" stroke-linecap="round" opacity=".35"/>
+  <circle cx="182" cy="82" r="4" fill="#15803D"/>
+  <circle cx="188" cy="92" r="3" fill="#65A30D"/>
+</svg>

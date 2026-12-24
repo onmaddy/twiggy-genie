@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" role="img" aria-label="Masala dosa illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFF8EC"/><stop offset=".55" stop-color="#F7DDA8"/><stop offset="1" stop-color="#E8B25E"/>
+    </linearGradient>
+    <linearGradient id="dosa" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F6D27E"/><stop offset=".6" stop-color="#D99A3D"/><stop offset="1" stop-color="#B06A1E"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="180" fill="url(#bg)"/>
+  <circle cx="44" cy="36" r="30" fill="#FFF9EE" opacity=".65"/>
+  <ellipse cx="120" cy="146" rx="88" ry="15" fill="#8A4B12" opacity=".16"/>
+  <ellipse cx="120" cy="132" rx="88" ry="22" fill="#FFFDF8"/>
+  <ellipse cx="120" cy="130" rx="76" ry="17" fill="none" stroke="#EADCC7" stroke-width="2"/>
+  <path d="M72 120c18-36 58-52 104-50-8 30-36 56-88 58-10 0-18-2-16-8z" fill="url(#dosa)"/>
+  <path d="M86 112c24-18 46-26 72-30" fill="none" stroke="#F8E3B0" stroke-width="4" stroke-linecap="round" opacity=".7"/>
+  <path d="M102 126c22-4 40-14 54-28" fill="none" stroke="#8A4B12" stroke-width="3" stroke-linecap="round" opacity=".4"/>
+  <circle cx="58" cy="122" r="16" fill="#FFFDF8" stroke="#EADCC7" stroke-width="2"/>
+  <circle cx="58" cy="122" r="10" fill="#E9B44C"/>
+  <circle cx="176" cy="124" r="14" fill="#FFFDF8" stroke="#EADCC7" stroke-width="2"/>
+  <circle cx="176" cy="124" r="8" fill="#15803D"/>
+  <path d="M50 68c-5-8 4-12 0-20M68 62c-5-8 4-12 0-20" fill="none" stroke="#B06A1E" stroke-width="3" stroke-linecap="round" opacity=".4"/>
+</svg>

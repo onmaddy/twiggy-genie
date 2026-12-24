@@ -16,3 +16,9 @@ export function formatEta(minutes: number): string {
 export function formatDuration(ms: number): string {
   return `${Math.round(ms).toLocaleString("en-IN")} ms`;
 }
+
+export function compactDuration(ms: number): string {
+  const value = Math.max(0, Math.round(ms));
+  if (value >= 1000) return `${(value / 1000).toFixed(1)}s`;
+  return `${value}ms`;
+}

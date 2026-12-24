@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180" role="img" aria-label="Street chaat illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFF4E8"/><stop offset=".55" stop-color="#F8D2A6"/><stop offset="1" stop-color="#E79A5C"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="180" fill="url(#bg)"/>
+  <circle cx="42" cy="34" r="28" fill="#FFF9F0" opacity=".6"/>
+  <ellipse cx="120" cy="148" rx="74" ry="12" fill="#7C2D12" opacity=".15"/>
+  <ellipse cx="120" cy="130" rx="80" ry="22" fill="#FFFDF8"/>
+  <ellipse cx="120" cy="128" rx="68" ry="16" fill="none" stroke="#EADCC7" stroke-width="2"/>
+  <path d="M78 118c4-30 20-48 42-48s38 18 42 48c-26 10-58 10-84 0z" fill="#E8A64D"/>
+  <path d="M88 108c18-8 46-8 64 0" fill="none" stroke="#F5D58B" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="100" cy="98" r="4" fill="#DC2626"/>
+  <circle cx="122" cy="90" r="4" fill="#15803D"/>
+  <circle cx="144" cy="102" r="4" fill="#FFFDF8"/>
+  <circle cx="112" cy="108" r="3.5" fill="#F97316"/>
+  <circle cx="134" cy="112" r="3.5" fill="#FACC15"/>
+  <path d="M96 84c14-8 34-8 48 0" fill="none" stroke="#B45309" stroke-width="3" stroke-linecap="round" stroke-dasharray="3 7"/>
+  <path d="M144 78c10-10 12-20 10-30 10 6 14 20 8 30-5 6-12 7-18 0z" fill="#15803D"/>
+  <path d="M64 112l16 14M176 112l-16 14" stroke="#FFFDF8" stroke-width="4" stroke-linecap="round"/>
+</svg>

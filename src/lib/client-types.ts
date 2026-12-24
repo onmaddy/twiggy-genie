@@ -36,6 +36,19 @@ export type CartState = {
   requiresHighValueConfirm: boolean;
 };
 
+export type DishRecommendation = {
+  id: string;
+  name: string;
+  price: number | null;
+  vegType?: string;
+  jainFriendly?: boolean;
+  spiceLevel?: number;
+  allergens?: string[];
+  etaMinutes?: number;
+  restaurantId: string;
+  restaurantName?: string;
+};
+
 export type ChatToolTrace = {
   name: string;
   argsSummary: string;
@@ -43,6 +56,28 @@ export type ChatToolTrace = {
   errorCode: string | null;
   isError: boolean;
   durationMs: number;
+  /** Safe prior-turn menu metadata for dish-name follow-up grounding. */
+  context?: {
+    restaurantId?: string;
+    restaurantName?: string;
+    dishNames?: string[];
+  };
+  /** Verified safe dishes from this get_menu result for compact UI cards. */
+  recommendations?: DishRecommendation[];
+};
+
+export type PriorTurnHint = {
+  restaurantId?: string;
+  restaurantName?: string;
+  dishNames?: string[];
+  assistantText?: string;
+};
+
+export type OrderCancelledInfo = {
+  orderId: string;
+  totalAmount?: number;
+  etaMinutes?: number;
+  updatedAt?: string;
 };
 
 export type ChatTurnStatus = "streaming" | "done" | "stopped" | "error" | "interrupted";
