@@ -5,6 +5,7 @@ import { Sparkles } from "lucide-react";
 import { Button, Card, Input, Label, Select, Pill } from "@/components/ui/primitives";
 import { SUPPORTED_ALLERGENS, VALID_DIETS } from "@/lib/cities";
 import { inr } from "@/lib/utils";
+import { postWithIdempotency } from "@/lib/http-client";
 import type { UserProfile } from "@/lib/client-types";
 
 export function AuthScreen({ onAuth }: { onAuth: (user: UserProfile) => void }) {
@@ -29,10 +30,8 @@ export function AuthScreen({ onAuth }: { onAuth: (user: UserProfile) => void }) 
         mode === "signup"
           ? { email, password, name, city, diet, allergens, default_budget: Number(budget) }
           : { email, password };
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+      const { res } = await postWithIdempotency(endpoint, payload, {
+        scope: mode === "signup" ? "auth-signup" : "auth-login",
       });
       const data = await res.json();
       if (!res.ok) {
@@ -112,7 +111,7 @@ export function AuthScreen({ onAuth }: { onAuth: (user: UserProfile) => void }) 
               </div>
               <div>
                 <Label>Allergens</Label>
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap gap-2">
                   {SUPPORTED_ALLERGENS.map((a) => {
                     const selected = allergens.includes(a);
                     return (
@@ -122,7 +121,7 @@ export function AuthScreen({ onAuth }: { onAuth: (user: UserProfile) => void }) 
                         onClick={() =>
                           setAllergens((prev) => (selected ? prev.filter((x) => x !== a) : [...prev, a]))
                         }
-                        className={`min-h-[36px] max-md:min-h-[44px] rounded-[var(--radius-pill)] border px-3 text-xs font-medium cursor-pointer ${
+                        className={`min-h-[36px] min-w-[44px] max-md:min-h-[44px] max-md:min-w-[44px] rounded-[var(--radius-pill)] border px-3 text-xs font-medium cursor-pointer ${
                           selected
                             ? "border-[var(--color-brand-primary)] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-text)]"
                             : "border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)]"

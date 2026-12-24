@@ -13,7 +13,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
     <button
       ref={ref}
       className={cn(
-        "inline-flex items-center justify-center gap-2 rounded-[var(--radius-button)] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none min-h-[36px] max-md:min-h-[44px] px-3.5 text-sm cursor-pointer",
+        "inline-flex items-center justify-center gap-2 rounded-[var(--radius-button)] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none min-h-[36px] max-md:min-h-[44px] max-md:min-w-[44px] px-3.5 text-sm cursor-pointer",
         variant === "primary" && "bg-[var(--color-brand-primary)] text-white shadow-[0_1px_1.5px_rgba(28,25,23,0.10)] hover:bg-[var(--color-brand-hover)] active:translate-y-px",
         variant === "secondary" && "bg-[var(--color-bg-subtle)] text-[var(--color-text-primary)] hover:bg-[var(--color-border-subtle)]",
         variant === "outline" && "border border-[var(--color-border-strong)] bg-[var(--color-bg-surface)] text-[var(--color-text-primary)] hover:bg-[var(--color-bg-subtle)]",

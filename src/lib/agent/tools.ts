@@ -262,6 +262,119 @@ export type ToolTraceEvent = {
   durationMs: number;
 };
 
+function traceText(value: unknown, maxChars = 120): string {
+  return typeof value === "string" ? value.slice(0, maxChars) : "";
+}
+
+function traceNumber(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function traceItems(raw: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (const entry of raw.slice(0, 40)) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const name = traceText(item.name);
+    if (!name) continue;
+    const quantity = Math.max(1, Math.round(traceNumber(item.quantity) || 1));
+    const unitPrice = Math.max(0, traceNumber(item.unitPrice));
+    out.push({
+      dishId: traceText(item.dishId, 16),
+      name,
+      quantity,
+      unitPrice,
+      lineTotal: Math.max(0, traceNumber(item.lineTotal) || unitPrice * quantity),
+      ...(typeof item.vegType === "string" ? { vegType: item.vegType } : {}),
+      ...(typeof item.jainFriendly === "boolean" ? { jainFriendly: item.jainFriendly } : {}),
+      ...(Array.isArray(item.allergens)
+        ? {
+            allergens: item.allergens
+              .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+              .slice(0, 8),
+          }
+        : {}),
+      ...(Number.isFinite(Number(item.spiceLevel)) && Number(item.spiceLevel) > 0
+        ? { spiceLevel: Math.round(Number(item.spiceLevel)) }
+        : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * UI-safe structured summary of a successful tool call. Never sent to the LLM;
+ * only attached to the SSE tool_trace event so the client can render the
+ * preview/confirmation state machine, receipt, and zero-result recovery chips
+ * without exposing raw MCP payloads.
+ */
+function buildUiTraceResult(name: ToolName, rawResult: unknown): Record<string, unknown> {
+  if (!rawResult || typeof rawResult !== "object") return { ok: true };
+  const obj = rawResult as Record<string, any>;
+  switch (name) {
+    case "search_restaurants":
+      return {
+        ok: true,
+        count: Array.isArray(obj.restaurants) ? obj.restaurants.length : 0,
+      };
+    case "get_menu": {
+      const dishes = Array.isArray(obj.dishes) ? obj.dishes : [];
+      return {
+        ok: true,
+        restaurantId: traceText(obj.restaurant?.id, 16),
+        restaurantName: traceText(obj.restaurant?.name),
+        safeDishCount: dishes.filter((d: any) => Boolean(d?.isSafeForUser)).length,
+      };
+    }
+    case "preview_order": {
+      const restaurant = obj.restaurant && typeof obj.restaurant === "object"
+        ? {
+            id: traceText(obj.restaurant.id, 16),
+            name: traceText(obj.restaurant.name),
+            ...(typeof obj.restaurant.city === "string" ? { city: obj.restaurant.city } : {}),
+            ...(typeof obj.restaurant.cuisine === "string" ? { cuisine: obj.restaurant.cuisine } : {}),
+            ...(typeof obj.restaurant.isOpen === "boolean" ? { isOpen: obj.restaurant.isOpen } : {}),
+          }
+        : null;
+      return {
+        ok: true,
+        confirmation_id: traceText(obj.confirmation_id ?? obj.confirmationId, 80),
+        expiresAt: typeof obj.expiresAt === "string" ? obj.expiresAt : null,
+        totalAmount: traceNumber(obj.totalAmount),
+        itemCount: Math.round(traceNumber(obj.itemCount)),
+        etaMinutes: Math.round(traceNumber(obj.etaMinutes)),
+        requiresHighValueConfirm:
+          Boolean(obj.requiresHighValueConfirm) || traceNumber(obj.totalAmount) > 2000,
+        deliveryAddress: traceText(obj.deliveryAddress, 200),
+        restaurant,
+        items: traceItems(obj.items),
+      };
+    }
+    case "place_order": {
+      const order = obj.order && typeof obj.order === "object" ? obj.order : null;
+      if (!order) return { ok: true };
+      return {
+        ok: true,
+        order: {
+          id: traceText(order.id, 80),
+          confirmationId: traceText(order.confirmationId, 80),
+          restaurantId: traceText(order.restaurantId, 16),
+          restaurantName: traceText(order.restaurantName),
+          status: traceText(order.status, 30),
+          totalAmount: traceNumber(order.totalAmount),
+          etaMinutes: Math.round(traceNumber(order.etaMinutes)),
+          createdAt: typeof order.createdAt === "string" ? order.createdAt : null,
+          items: traceItems(order.items),
+        },
+      };
+    }
+    default:
+      return { ok: true };
+  }
+}
+
 /** Execute one of the 8 exact tool handlers, strictly bound to the authenticated user. */
 export async function executeBoundTool(
   user: TGUser,
@@ -351,7 +464,7 @@ export async function executeBoundTool(
       type: "tool_trace",
       name,
       argsSummary: summarizeArgs(name, args),
-      result: errorCode ? { error: errorCode } : { ok: true },
+      result: errorCode ? { error: errorCode } : buildUiTraceResult(name, resultObj),
       errorCode,
       isError: Boolean(response.isError),
       durationMs: Date.now() - started,

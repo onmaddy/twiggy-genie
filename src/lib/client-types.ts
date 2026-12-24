@@ -111,3 +111,55 @@ export type OrderStreamStatus = {
   etaMinutes: number;
   updatedAt: string;
 };
+
+export type OrderPreviewItem = {
+  dishId: string;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  lineTotal: number;
+  vegType?: string;
+  jainFriendly?: boolean;
+  allergens?: string[];
+  spiceLevel?: number;
+};
+
+export type OrderPreview = {
+  confirmationId: string;
+  expiresAt: string;
+  totalAmount: number;
+  itemCount: number;
+  etaMinutes: number;
+  requiresHighValueConfirm: boolean;
+  deliveryAddress?: string;
+  restaurant: {
+    id: string;
+    name: string;
+    city?: string;
+    cuisine?: string;
+    isOpen?: boolean;
+  } | null;
+  items: OrderPreviewItem[];
+  /** Client receipt time, used only for freshness checks if expiresAt is missing. */
+  receivedAt?: string;
+};
+
+export type PlacedOrderReceipt = {
+  orderId: string;
+  restaurantId?: string;
+  restaurantName?: string;
+  status?: string;
+  totalAmount: number;
+  etaMinutes?: number;
+  createdAt: string;
+  confirmationId?: string;
+  items: OrderPreviewItem[];
+};
+
+export type ChatAction =
+  | { type: "preview_order" }
+  | {
+      type: "place_order";
+      confirmation_id: string;
+      confirm_high_value?: boolean;
+    };

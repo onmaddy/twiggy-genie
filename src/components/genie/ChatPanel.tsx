@@ -17,11 +17,21 @@ import {
 import { Button, Card, Input } from "@/components/ui/primitives";
 import { DishRecommendationCard, ToolTraceGroup } from "./ToolTrace";
 import { OrderTracker } from "./OrderTracker";
+import { OrderReceiptCard } from "./OrderReceipt";
+import { postWithIdempotency } from "@/lib/http-client";
+import {
+  isConfirmReplyText,
+  isZeroResultMessage,
+  receiptFromTrace,
+} from "@/lib/ui/orderTrace";
 import type {
+  CartState,
   ChatMessage,
   ChatToolTrace,
   DishRecommendation,
   OrderCancelledInfo,
+  OrderPreview,
+  PlacedOrderReceipt,
   PriorTurnHint,
 } from "@/lib/client-types";
 
@@ -38,6 +48,60 @@ const TOOL_PHASES: Record<string, string> = {
 
 const INLINE_TOKEN_RE =
   /(\*\*[^*]+\*\*|`[^`]+`|\bETA\s+\d+\s*(?:min|mins|minutes?)\b|\b\d+\s*(?:min|mins|minutes?)\s+ETA\b|\bspice\s+level\s+[1-5]\b|₹[\d,]+(?:\.\d+)?)/gi;
+
+let earconContext: AudioContext | null = null;
+
+/** Subtle synthesized earcon cues (no audio files / no external assets). */
+function playEarcon(kind: "cue" | "listen" | "success" | "alert") {
+  if (typeof window === "undefined") return;
+  try {
+    const w = window as typeof window & { webkitAudioContext?: typeof AudioContext };
+    const Ctor = w.AudioContext || w.webkitAudioContext;
+    if (!Ctor) return;
+    if (!earconContext) earconContext = new Ctor();
+    const ctx = earconContext;
+    if (ctx.state === "suspended") void ctx.resume?.();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const start = ctx.currentTime;
+    const base = kind === "alert" ? 300 : kind === "success" ? 820 : kind === "listen" ? 620 : 700;
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(base, start);
+    if (kind === "success") osc.frequency.setValueAtTime(1120, start + 0.09);
+    gain.gain.setValueAtTime(0.0001, start);
+    gain.gain.exponentialRampToValueAtTime(0.03, start + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + (kind === "success" ? 0.2 : 0.12));
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(start);
+    osc.stop(start + 0.22);
+  } catch {
+    // Audio unavailable — fail silently.
+  }
+}
+
+/** One short spoken sentence for concise TTS replies. */
+function conciseSpokenSentence(content: string): string {
+  const plain = content
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[*_`#>|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!plain) return "";
+  const firstSentence = plain.match(/^(.{1,150}?[.!?।](?:\s|$))/)?.[1] ?? plain.slice(0, 150);
+  return firstSentence.trim();
+}
+
+function receiptForMessage(m: ChatMessage): PlacedOrderReceipt | null {
+  const traces = m.traces ?? [];
+  for (let i = traces.length - 1; i >= 0; i--) {
+    const trace = traces[i];
+    if (trace.name !== "place_order" || trace.isError) continue;
+    const receipt = receiptFromTrace(trace);
+    if (receipt) return receipt;
+  }
+  return null;
+}
 
 /** Safe lightweight Markdown + inline chips: **bold**, `code`, price, spice, ETA. */
 function renderInline(text: string): React.ReactNode[] {
@@ -213,8 +277,17 @@ function recommendationsForMessage(
     if (trace.name !== "get_menu" || trace.isError) continue;
     const recs = trace.recommendations ?? [];
     if (!recs.length) continue;
+    // Deduplicate strictly by dishId before ranking/rendering cards.
+    const seenDishIds = new Set<string>();
+    const uniqueRecs = recs.filter((dish) => {
+      const id = typeof dish?.id === "string" ? dish.id.trim() : "";
+      if (!id || seenDishIds.has(id)) return false;
+      seenDishIds.add(id);
+      return true;
+    });
+    if (!uniqueRecs.length) continue;
     const text = m.content.toLowerCase();
-    const ranked = recs
+    const ranked = uniqueRecs
       .map((dish, idx) => ({
         dish,
         idx,
@@ -241,7 +314,16 @@ export const ChatPanel = React.forwardRef<
     setStreaming: React.Dispatch<React.SetStateAction<boolean>>;
     onToolComplete: (trace: ChatToolTrace) => void;
     onOrderCancelled?: (info: OrderCancelledInfo) => void;
-    profileAllergens?: string[];
+    cart?: CartState | null;
+    activePreview?: OrderPreview | null;
+    confirming?: boolean;
+    onAddDish?: (dishId: string) => Promise<{ ok: boolean; error?: string }>;
+    onSetQuantity?: (
+      dishId: string,
+      quantity: number
+    ) => Promise<{ ok: boolean; error?: string }>;
+    onRemoveItem?: (dishId: string) => Promise<{ ok: boolean; error?: string }>;
+    onConfirmReply?: (text: string) => Promise<void> | void;
   }
 >(function ChatPanel(
   {
@@ -251,7 +333,13 @@ export const ChatPanel = React.forwardRef<
     setStreaming,
     onToolComplete,
     onOrderCancelled,
-    profileAllergens = [],
+    cart = null,
+    activePreview = null,
+    confirming = false,
+    onAddDish,
+    onSetQuantity,
+    onRemoveItem,
+    onConfirmReply,
   },
   ref
 ) {
@@ -438,6 +526,10 @@ export const ChatPanel = React.forwardRef<
           )
         );
         onToolComplete(trace);
+        if (speakReplies) {
+          if (trace.isError) playEarcon("alert");
+          else if (trace.name === "place_order") playEarcon("success");
+        }
         const nextPhase = trace.errorCode
           ? "Reviewing guardrail…"
           : TOOL_PHASES[trace.name] ?? "Working…";
@@ -454,15 +546,16 @@ export const ChatPanel = React.forwardRef<
     };
 
     try {
-      const res = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
+      // Safari-safe POST: client Idempotency-Key + one bounded retry (250ms)
+      // only when fetch rejects with a TypeError before any response arrives.
+      const { res } = await postWithIdempotency(
+        "/api/chat",
+        {
           messages: requestMessages,
           ...(priorTurn ? { priorTurn } : {}),
-        }),
-        signal: controller.signal,
-      });
+        },
+        { scope: "chat", signal: controller.signal }
+      );
       if (disposed) return;
 
       if (!res.ok) {
@@ -582,6 +675,21 @@ export const ChatPanel = React.forwardRef<
   function send(text: string) {
     const trimmed = text.trim();
     if (!trimmed) return;
+
+    // Explicit confirmation after a live preview executes place_order directly
+    // (no preview re-print, no duplicate submit while one is in flight).
+    if (activePreview && onConfirmReply && isConfirmReplyText(trimmed)) {
+      if (confirming) {
+        setDraft("");
+        return;
+      }
+      if (!streaming) {
+        setDraft("");
+        nearBottomRef.current = true;
+        void onConfirmReply(trimmed);
+        return;
+      }
+    }
 
     // Intentionally supersede any in-flight turn: finalize its bubble cleanly
     // (drop if empty, keep partial text as stopped without an error banner).
@@ -727,6 +835,7 @@ export const ChatPanel = React.forwardRef<
     try {
       rec.start();
       setListening(true);
+      playEarcon("listen");
     } catch {
       setListening(false);
     }
@@ -743,15 +852,19 @@ export const ChatPanel = React.forwardRef<
           (m.status === undefined || m.status === "done")
       );
     if (!last) return;
-    // speak only the latest completed assistant message
+    // Speak only the latest completed assistant turn, as one concise sentence.
     const id = last.id;
+    const spoken = conciseSpokenSentence(last.content);
+    if (!spoken) return;
     const w = window as any;
     if (w.__tgLastSpoken === id) return;
     w.__tgLastSpoken = id;
     try {
+      playEarcon("cue");
       window.speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(last.content.slice(0, 800));
-      u.lang = /[\u0900-\u097F]/.test(last.content) ? "hi-IN" : "en-IN";
+      const u = new SpeechSynthesisUtterance(spoken);
+      u.lang = /[\u0900-\u097F]/.test(spoken) ? "hi-IN" : "en-IN";
+      u.rate = 1.05;
       window.speechSynthesis.speak(u);
     } catch {}
   }, [messages, speakReplies, ttsSupported, streaming]);
@@ -767,6 +880,12 @@ export const ChatPanel = React.forwardRef<
     }
     return null;
   }
+
+  const cartQuantities = React.useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of cart?.items ?? []) map.set(item.dishId, item.quantity);
+    return map;
+  }, [cart]);
 
   return (
     <Card
@@ -853,6 +972,15 @@ export const ChatPanel = React.forwardRef<
           messages.map((m, idx) => {
             const isLast = idx === messages.length - 1;
             const recs = m.role === "assistant" ? recommendationsForMessage(m) : null;
+            const receipt = m.role === "assistant" ? receiptForMessage(m) : null;
+            const placedOrderId =
+              m.role === "assistant"
+                ? receipt?.orderId ?? placedOrderIdForMessage(m)
+                : null;
+            const showZeroResultChips =
+              m.role === "assistant" &&
+              m.status !== "streaming" &&
+              isZeroResultMessage(m);
             const showStatus =
               m.role === "assistant" &&
               m.status !== undefined &&
@@ -929,16 +1057,54 @@ export const ChatPanel = React.forwardRef<
                       <div className="grid gap-2">
                         {recs.items.map((dish) => (
                           <DishRecommendationCard
-                            key={`${dish.restaurantId}-${dish.id}`}
+                            key={dish.id}
                             dish={dish}
-                            profileAllergens={profileAllergens}
-                            disabled={streaming}
-                            onAdd={(name) => send(`Add ${name} to my cart`)}
+                            cartQuantity={cartQuantities.get(dish.id) ?? 0}
+                            disabled={streaming || confirming}
+                            onAddDish={onAddDish}
+                            onSetQuantity={onSetQuantity}
+                            onRemoveItem={onRemoveItem}
                           />
                         ))}
                       </div>
                     </div>
                   )}
+                  {showZeroResultChips && (
+                    <div
+                      className="mt-2.5 flex flex-wrap items-center gap-2"
+                      role="group"
+                      aria-label="Recover from zero results"
+                    >
+                      <span className="text-[11px] font-medium text-[var(--color-text-muted)]">
+                        Try a quick change:
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => send("Drop the spice filter and show safe options")}
+                      >
+                        Drop spice
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => send("Raise my budget and show safe options")}
+                      >
+                        Raise budget
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => send("Show Veg options")}
+                      >
+                        Show Veg options
+                      </Button>
+                    </div>
+                  )}
+                  {receipt && <OrderReceiptCard receipt={receipt} />}
                   {m.traces && m.traces.length > 0 && <ToolTraceGroup traces={m.traces} />}
                   {showStatus && (
                     <div
@@ -966,10 +1132,11 @@ export const ChatPanel = React.forwardRef<
                       )}
                     </div>
                   )}
-                  {m.role === "assistant" && placedOrderIdForMessage(m) && (
+                  {m.role === "assistant" && placedOrderId && (
                     <div className="mt-3">
                       <OrderTracker
-                        orderId={placedOrderIdForMessage(m)!}
+                        orderId={placedOrderId}
+                        createdAt={receipt?.createdAt}
                         onCancelled={onOrderCancelled}
                       />
                     </div>

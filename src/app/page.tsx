@@ -1,25 +1,36 @@
 "use client";
 
 import * as React from "react";
-import { ShieldCheck, ShoppingBag, Sparkles, UserRound, Wallet } from "lucide-react";
+import { ShieldCheck, ShoppingBag, Sparkles, UserRound, Wallet, X } from "lucide-react";
 import { Button } from "@/components/ui/primitives";
 import { AuthScreen } from "@/components/genie/AuthScreen";
 import { ProfileDrawer } from "@/components/genie/ProfileDrawer";
 import { ChatPanel, type ChatPanelHandle } from "@/components/genie/ChatPanel";
-import { CartPanel } from "@/components/genie/CartPanel";
+import { CartPanel, type CartMutationResult } from "@/components/genie/CartPanel";
 import { OrderTracker } from "@/components/genie/OrderTracker";
 import { inr } from "@/lib/utils";
+import { createIdempotencyKey, postWithIdempotency } from "@/lib/http-client";
+import {
+  buildPlaceOrderErrorTrace,
+  buildPlacedOrderTrace,
+  isPreviewActive,
+  latestPreviewFromMessages,
+  previewMatchesCart,
+  receiptFromTrace,
+} from "@/lib/ui/orderTrace";
 import type {
   CartState,
   ChatMessage,
   ChatToolTrace,
   OrderCancelledInfo,
+  OrderPreview,
   OrderRecord,
   UserProfile,
 } from "@/lib/client-types";
 
 const CART_REFRESH_TOOLS = new Set(["add_to_cart", "preview_order", "place_order", "cancel_order"]);
 const ORDER_REFRESH_TOOLS = new Set(["place_order", "cancel_order"]);
+const SHEET_DISMISS_PX = 90;
 
 export default function Home() {
   const [user, setUser] = React.useState<UserProfile | null>(null);
@@ -31,9 +42,22 @@ export default function Home() {
   const [messages, setMessages] = React.useState<ChatMessage[]>([]);
   const [streaming, setStreaming] = React.useState(false);
   const [lastCancelledOrder, setLastCancelledOrder] = React.useState<OrderRecord | null>(null);
+  const [confirming, setConfirming] = React.useState(false);
+  const [confirmError, setConfirmError] = React.useState<string | null>(null);
+  const [previewNow, setPreviewNow] = React.useState(() => Date.now());
+  const [sheetDragY, setSheetDragY] = React.useState(0);
+  const [sheetDragging, setSheetDragging] = React.useState(false);
   const cancelledConfirmationsRef = React.useRef<Set<string>>(new Set());
   const ordersRef = React.useRef<OrderRecord[]>([]);
   const chatRef = React.useRef<ChatPanelHandle | null>(null);
+  const activePreviewRef = React.useRef<OrderPreview | null>(null);
+  const confirmingRef = React.useRef(false);
+  const sheetDragRef = React.useRef({
+    startY: 0,
+    delta: 0,
+    pointerId: -1,
+    dragging: false,
+  });
 
   React.useEffect(() => {
     ordersRef.current = orders;
@@ -75,10 +99,258 @@ export default function Home() {
     })();
   }, [refreshCart, refreshOrders]);
 
+  // Derive the live order preview from verified tool traces and keep it valid
+  // only while it is unexpired and still matches the cart hash inputs.
+  const pendingPreview = React.useMemo(() => latestPreviewFromMessages(messages), [messages]);
+
+  React.useEffect(() => {
+    setPreviewNow(Date.now());
+    if (!pendingPreview) return;
+    const timer = window.setInterval(() => setPreviewNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [pendingPreview]);
+
+  // A preview that still matches the current cart (kept for CartPanel's
+  // expired-state notice), and the subset that is still live for one-tap
+  // confirm, chat "yes", and the sticky mobile bar.
+  const matchingPreview = React.useMemo<OrderPreview | null>(() => {
+    if (!pendingPreview) return null;
+    if (!previewMatchesCart(pendingPreview, cart)) return null;
+    return pendingPreview;
+  }, [pendingPreview, cart]);
+
+  const activePreview = React.useMemo<OrderPreview | null>(() => {
+    const preview = matchingPreview;
+    if (!preview) return null;
+    const expires = Date.parse(preview.expiresAt);
+    if (!Number.isFinite(expires) || expires <= previewNow) return null;
+    return preview;
+  }, [matchingPreview, previewNow]);
+
+  React.useEffect(() => {
+    activePreviewRef.current = activePreview;
+  }, [activePreview]);
+
+  // Close the mobile cart sheet + release body scroll on desktop resize.
+  React.useEffect(() => {
+    if (!cartOpen) {
+      setSheetDragY(0);
+      setSheetDragging(false);
+      return;
+    }
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setCartOpen(false);
+    };
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const onBreakpoint = () => {
+      if (mq.matches) setCartOpen(false);
+    };
+    if (mq.matches) setCartOpen(false);
+    window.addEventListener("keydown", onKey);
+    mq.addEventListener?.("change", onBreakpoint);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", onKey);
+      mq.removeEventListener?.("change", onBreakpoint);
+    };
+  }, [cartOpen]);
+
+  const mutateCart = React.useCallback(
+    async (
+      action: "add" | "set_quantity" | "remove",
+      dishId: string,
+      quantity?: number
+    ): Promise<CartMutationResult> => {
+      try {
+        const payload = {
+          action,
+          dishId,
+          ...(quantity != null ? { quantity } : {}),
+        };
+        const { res } = await postWithIdempotency("/api/cart", payload, { scope: "cart" });
+        const data = await res.json().catch(() => ({} as Record<string, unknown>));
+        if (!res.ok) {
+          return {
+            ok: false,
+            error:
+              typeof data?.message === "string" && data.message
+                ? data.message
+                : "Could not update your cart.",
+          };
+        }
+        if (data && typeof data === "object" && Array.isArray((data as { items?: unknown }).items)) {
+          setCart(data as CartState);
+        } else {
+          void refreshCart();
+        }
+        setConfirmError(null);
+        return { ok: true };
+      } catch {
+        return { ok: false, error: "Network error while updating your cart. Please try again." };
+      }
+    },
+    [refreshCart]
+  );
+
+  const addDish = React.useCallback(
+    (dishId: string) => mutateCart("add", dishId),
+    [mutateCart]
+  );
+  const setDishQuantity = React.useCallback(
+    (dishId: string, quantity: number) => mutateCart("set_quantity", dishId, quantity),
+    [mutateCart]
+  );
+  const removeDish = React.useCallback(
+    (dishId: string) => mutateCart("remove", dishId),
+    [mutateCart]
+  );
+
+  const appendOrderErrorMessage = React.useCallback(
+    (userText: string | undefined, message: string, code: string, durationMs: number) => {
+      const preview = activePreviewRef.current;
+      const summary = preview
+        ? `place_order(confirmation_id=${preview.confirmationId.slice(0, 8)}…)`
+        : "place_order()";
+      const errorTrace = buildPlaceOrderErrorTrace(code, summary, durationMs);
+      const newMessages: ChatMessage[] = [];
+      if (userText) {
+        newMessages.push({ id: crypto.randomUUID(), role: "user", content: userText });
+      }
+      newMessages.push({
+        id: crypto.randomUUID(),
+        role: "assistant",
+        content: message,
+        traces: [errorTrace],
+        status: "done",
+      });
+      setMessages((prev) => [...prev, ...newMessages]);
+    },
+    []
+  );
+
+  /**
+   * Deterministic confirm step for the order-preview state machine. Sends the
+   * single-use confirmation_id through the same place_order guardrails used by
+   * /mcp, with a client Idempotency-Key and one Safari-safe retry.
+   */
+  const confirmPreview = React.useCallback(
+    async (
+      opts: { userText?: string; confirmHighValue?: boolean } = {}
+    ): Promise<void> => {
+      if (confirmingRef.current) return;
+      const preview = activePreviewRef.current;
+      if (!preview) {
+        setConfirmError("Request a fresh preview before confirming your order.");
+        return;
+      }
+      if (!isPreviewActive(preview)) {
+        const message = "That preview expired. Refresh the preview for a new 5:00 hold.";
+        setConfirmError(message);
+        if (opts.userText) {
+          appendOrderErrorMessage(opts.userText, message, "CONFIRMATION_EXPIRED", 0);
+        }
+        return;
+      }
+
+      confirmingRef.current = true;
+      setConfirming(true);
+      setConfirmError(null);
+      const startedAt = Date.now();
+      const argsSummary = `place_order(confirmation_id=${preview.confirmationId.slice(0, 8)}…)`;
+      try {
+        const { res } = await postWithIdempotency(
+          "/api/orders/confirm",
+          {
+            confirmation_id: preview.confirmationId,
+            confirm_high_value: opts.confirmHighValue === true,
+          },
+          {
+            scope: "place-order",
+            idempotencyKey: createIdempotencyKey("place-order"),
+          }
+        );
+        const data = await res
+          .json()
+          .catch(() => ({} as Record<string, unknown>));
+        const durationMs = Date.now() - startedAt;
+
+        if (!res.ok) {
+          const message =
+            typeof data?.message === "string" && data.message
+              ? data.message
+              : "Could not place the order.";
+          const code = typeof data?.error === "string" ? data.error : "ORDER_REJECTED";
+          setConfirmError(message);
+          if (opts.userText) {
+            appendOrderErrorMessage(opts.userText, message, code, durationMs);
+          }
+          return;
+        }
+
+        const trace = buildPlacedOrderTrace(data, argsSummary, durationMs);
+        const receipt = trace ? receiptFromTrace(trace) : null;
+        const restaurantName =
+          receipt?.restaurantName || preview.restaurant?.name || "your restaurant";
+        const totalAmount = receipt?.totalAmount ?? preview.totalAmount;
+        const assistantText = receipt
+          ? `Order placed at ${restaurantName} — ${inr(totalAmount)}. Order #${receipt.orderId.slice(0, 8)} confirmed.`
+          : `Order placed at ${restaurantName} — ${inr(totalAmount)}.`;
+        const newMessages: ChatMessage[] = [];
+        if (opts.userText) {
+          newMessages.push({ id: crypto.randomUUID(), role: "user", content: opts.userText });
+        }
+        newMessages.push({
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: assistantText,
+          ...(trace ? { traces: [trace] } : {}),
+          status: "done",
+        });
+        setMessages((prev) => [...prev, ...newMessages]);
+        setConfirmError(null);
+        setLastCancelledOrder(null);
+        setCartOpen(false);
+        await Promise.all([refreshCart(), refreshOrders()]);
+      } catch {
+        const message = "Network error while placing the order. Please try again.";
+        setConfirmError(message);
+        if (opts.userText) {
+          appendOrderErrorMessage(
+            opts.userText,
+            message,
+            "ORDER_NETWORK_ERROR",
+            Date.now() - startedAt
+          );
+        }
+      } finally {
+        confirmingRef.current = false;
+        setConfirming(false);
+      }
+    },
+    [appendOrderErrorMessage, refreshCart, refreshOrders]
+  );
+
+  const confirmFromChatReply = React.useCallback(
+    (text: string) => {
+      const preview = activePreviewRef.current;
+      return confirmPreview({
+        userText: text,
+        confirmHighValue: Boolean(preview?.requiresHighValueConfirm),
+      });
+    },
+    [confirmPreview]
+  );
+
   function onToolComplete(trace: ChatToolTrace) {
     if (CART_REFRESH_TOOLS.has(trace.name) && !trace.isError) void refreshCart();
     if (ORDER_REFRESH_TOOLS.has(trace.name) && !trace.isError) void refreshOrders();
-    if (trace.name === "place_order" && !trace.isError) setLastCancelledOrder(null);
+    if (trace.name === "place_order" && !trace.isError) {
+      setLastCancelledOrder(null);
+      setConfirmError(null);
+    }
+    if (trace.name === "preview_order" && !trace.isError) setConfirmError(null);
   }
 
   const handleOrderCancelled = React.useCallback(
@@ -139,6 +411,10 @@ export default function Home() {
     setUser(nextUser);
     setMessages([]);
     setLastCancelledOrder(null);
+    setCartOpen(false);
+    setConfirmError(null);
+    setConfirming(false);
+    confirmingRef.current = false;
     cancelledConfirmationsRef.current.clear();
     await Promise.all([refreshCart(), refreshOrders()]);
   }
@@ -146,12 +422,48 @@ export default function Home() {
   async function onLogout() {
     await fetch("/api/auth/logout", { method: "POST" });
     setProfileOpen(false);
+    setCartOpen(false);
     setUser(null);
     setCart(null);
     setOrders([]);
     setMessages([]);
     setLastCancelledOrder(null);
+    setConfirmError(null);
+    setConfirming(false);
+    confirmingRef.current = false;
     cancelledConfirmationsRef.current.clear();
+  }
+
+  function handleSheetPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    sheetDragRef.current = {
+      startY: event.clientY,
+      delta: 0,
+      pointerId: event.pointerId,
+      dragging: true,
+    };
+    setSheetDragging(true);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Pointer capture may be unavailable.
+    }
+  }
+
+  function handleSheetPointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    const state = sheetDragRef.current;
+    if (!state.dragging || state.pointerId !== event.pointerId) return;
+    state.delta = Math.max(0, event.clientY - state.startY);
+    setSheetDragY(state.delta);
+  }
+
+  function handleSheetPointerEnd(event: React.PointerEvent<HTMLDivElement>) {
+    const state = sheetDragRef.current;
+    if (!state.dragging || state.pointerId !== event.pointerId) return;
+    state.dragging = false;
+    setSheetDragging(false);
+    if (state.delta > SHEET_DISMISS_PX) setCartOpen(false);
+    setSheetDragY(0);
   }
 
   if (loading) {
@@ -181,8 +493,27 @@ export default function Home() {
   const activeOrder = orders.find((o) => o.status !== "DELIVERED" && o.status !== "CANCELLED");
   const displayedOrder = activeOrder ?? lastCancelledOrder;
 
+  const renderCartPanel = () => (
+    <CartPanel
+      cart={cart}
+      onRefresh={refreshCart}
+      onCheckout={() => {
+        chatRef.current?.sendMessage("Preview my order");
+        setCartOpen(false);
+      }}
+      activePreview={matchingPreview}
+      onSetQuantity={setDishQuantity}
+      onRemoveItem={removeDish}
+      onConfirmPreview={(opts) =>
+        confirmPreview({ confirmHighValue: opts?.confirmHighValue })
+      }
+      confirming={confirming}
+      confirmError={confirmError}
+    />
+  );
+
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex min-h-screen flex-col pb-[76px] lg:pb-0">
       <header className="sticky top-0 z-30 flex h-[56px] items-center gap-3 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)] lg:px-6">
         <span className="flex items-center gap-2.5">
           <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)]">
@@ -220,8 +551,8 @@ export default function Home() {
             variant="outline"
             size="sm"
             className="lg:hidden"
-            onClick={() => setCartOpen((v) => !v)}
-            aria-label="Toggle cart"
+            onClick={() => setCartOpen(true)}
+            aria-label="Open live cart"
           >
             <ShoppingBag size={14} />
             <span className="font-mono tabular-nums">{cart?.itemCount ?? 0}</span>
@@ -235,6 +566,7 @@ export default function Home() {
             <OrderTracker
               key={displayedOrder.id}
               orderId={displayedOrder.id}
+              createdAt={displayedOrder.createdAt}
               initialCancelled={displayedOrder.status === "CANCELLED"}
               onCancelled={handleOrderCancelled}
               onDismiss={
@@ -253,24 +585,113 @@ export default function Home() {
               setStreaming={setStreaming}
               onToolComplete={onToolComplete}
               onOrderCancelled={handleOrderCancelled}
-              profileAllergens={user.allergens}
+              cart={cart}
+              activePreview={activePreview}
+              confirming={confirming}
+              onAddDish={addDish}
+              onSetQuantity={setDishQuantity}
+              onRemoveItem={removeDish}
+              onConfirmReply={confirmFromChatReply}
             />
           </div>
         </main>
 
-        <aside className={`${cartOpen ? "block" : "hidden"} lg:block`}>
-          <div className="h-full min-h-[520px]">
-            <CartPanel
-              cart={cart}
-              onRefresh={refreshCart}
-              onCheckout={() => {
-                chatRef.current?.sendMessage("Preview my order");
-                setCartOpen(false);
-              }}
-            />
+        <aside className="hidden lg:block">
+          <div className="sticky top-[72px] h-full min-h-[520px] max-h-[calc(100vh-88px)]">
+            {renderCartPanel()}
           </div>
         </aside>
       </div>
+
+      {/* Sticky mobile cart bar (below 1024px) */}
+      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-2.5 shadow-[0_-10px_30px_-22px_rgba(28,25,23,0.45)] lg:hidden">
+        <div className="mx-auto flex max-w-[680px] items-center gap-3">
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-xs font-semibold text-[var(--color-text-primary)]">
+              {cart?.restaurant?.name ?? "Live Cart"}
+            </p>
+            <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] text-[var(--color-text-muted)]">
+              <span className="font-mono tabular-nums text-[var(--color-text-secondary)]">
+                {cart?.itemCount ?? 0} item{(cart?.itemCount ?? 0) === 1 ? "" : "s"}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono font-semibold tabular-nums text-[var(--color-text-primary)]">
+                {inr(cart?.totalAmount ?? 0)}
+              </span>
+              {activePreview && (
+                <span className="rounded-full bg-[var(--color-warn-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--color-warn-text)]">
+                  Preview ready
+                </span>
+              )}
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant={activePreview ? "primary" : "outline"}
+            size="sm"
+            className="shrink-0"
+            onClick={() => setCartOpen(true)}
+            aria-label={
+              activePreview
+                ? `Review and confirm ${inr(activePreview.totalAmount)} in live cart`
+                : "Open live cart"
+            }
+          >
+            <ShoppingBag size={14} aria-hidden="true" />
+            {activePreview ? `Confirm ${inr(activePreview.totalAmount)}` : "View cart"}
+          </Button>
+        </div>
+      </div>
+
+      {/* Draggable mobile cart drawer (below 1024px) */}
+      {cartOpen && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col justify-end lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Live Cart"
+        >
+          <div
+            className="absolute inset-0 bg-[var(--color-text-primary)]/40"
+            onClick={() => setCartOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            className={`relative z-10 flex max-h-[88vh] flex-col overflow-hidden rounded-t-[16px] border-t border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] shadow-[0_-16px_44px_-24px_rgba(28,25,23,0.4)] ${
+              sheetDragging ? "" : "transition-transform duration-200 ease-out motion-reduce:transition-none"
+            }`}
+            style={{ transform: `translateY(${sheetDragY}px)` }}
+          >
+            <div
+              className="flex touch-none select-none items-center justify-between px-4 pb-1 pt-2"
+              onPointerDown={handleSheetPointerDown}
+              onPointerMove={handleSheetPointerMove}
+              onPointerUp={handleSheetPointerEnd}
+              onPointerCancel={handleSheetPointerEnd}
+              role="presentation"
+              aria-label="Drag down to close cart"
+            >
+              <span className="w-11" aria-hidden="true" />
+              <span
+                className="h-1.5 w-11 rounded-full bg-[var(--color-border-strong)]"
+                aria-hidden="true"
+              />
+              <button
+                type="button"
+                onClick={() => setCartOpen(false)}
+                onPointerDown={(event) => event.stopPropagation()}
+                aria-label="Close cart drawer"
+                className="inline-flex h-11 w-11 items-center justify-center rounded-full text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-subtle)] cursor-pointer"
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-hidden px-2 pb-3">
+              {renderCartPanel()}
+            </div>
+          </div>
+        </div>
+      )}
 
       <ProfileDrawer
         open={profileOpen}

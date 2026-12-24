@@ -490,6 +490,133 @@ export async function addToCartTool(user: TGUser, args: any) {
   return viewCartTool(user, {});
 }
 
+/**
+ * Idempotent one-tap add used by the web UI "+ Add" button: if the dish is
+ * already in the user's cart, leave the quantity untouched and return the
+ * current cart. All add_to_cart guardrails still run for new items.
+ */
+export async function addToCartOnceTool(user: TGUser, args: { dishId?: unknown }) {
+  const dishId = typeof args?.dishId === "string" ? args.dishId.trim() : "";
+  if (!dishId) return guardrailRejection("INVALID_ARGS", "dishId is required.");
+  const cart = await getOrCreateCart(user);
+  const [existing] = await db
+    .select({ id: cartItems.id })
+    .from(cartItems)
+    .where(and(eq(cartItems.cartId, cart.id), eq(cartItems.dishId, dishId)))
+    .limit(1);
+  if (existing) {
+    // Idempotent no-op, but still enforce closed/diet/allergen guardrails.
+    const [dish] = await db.select().from(dishes).where(eq(dishes.id, dishId)).limit(1);
+    if (!dish) return guardrailRejection("DISH_NOT_FOUND", "Dish not found.");
+    const [restaurant] = await db
+      .select()
+      .from(restaurants)
+      .where(eq(restaurants.id, dish.restaurantId))
+      .limit(1);
+    if (!restaurant) return guardrailRejection("RESTAURANT_NOT_FOUND", "Restaurant not found.");
+    if (!restaurant.isOpen) {
+      return guardrailRejection("RESTAURANT_CLOSED", "This restaurant is not accepting orders right now.");
+    }
+    const dietCheck = checkDietCompliance(user.diet, dish);
+    if (!dietCheck.allowed) {
+      return guardrailRejection("DIET_VIOLATION", dietCheck.reason || "Dish not allowed for your diet.");
+    }
+    const allergenCheck = checkAllergenCompliance(user.allergens, dish);
+    if (!allergenCheck.allowed) {
+      return guardrailRejection(
+        "ALLERGEN_VIOLATION",
+        `${allergenCheck.reason || "Contains a declared allergen"} (${allergenCheck.matched.join(", ")}).`
+      );
+    }
+    return viewCartTool(user, {});
+  }
+  return addToCartTool(user, { dishId, quantity: 1 });
+}
+
+/** Set an exact quantity for an existing cart line (user-scoped). */
+export async function setCartItemQuantityTool(
+  user: TGUser,
+  args: { dishId?: unknown; quantity?: unknown }
+) {
+  const dishId = typeof args?.dishId === "string" ? args.dishId.trim() : "";
+  const quantity = Number(args?.quantity);
+  if (!dishId || !Number.isFinite(quantity) || !Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
+    return guardrailRejection("INVALID_QUANTITY", "Quantity must be a whole number between 1 and 50.");
+  }
+  const [cart] = await db
+    .select()
+    .from(carts)
+    .where(eq(carts.userId, user.id))
+    .limit(1);
+  if (!cart) return guardrailRejection("EMPTY_CART", "Your cart is empty.");
+  const [existing] = await db
+    .select()
+    .from(cartItems)
+    .where(and(eq(cartItems.cartId, cart.id), eq(cartItems.dishId, dishId)))
+    .limit(1);
+  if (!existing) return guardrailRejection("CART_ITEM_NOT_FOUND", "That item is not in your cart.");
+
+  const [dish] = await db.select().from(dishes).where(eq(dishes.id, dishId)).limit(1);
+  if (!dish) return guardrailRejection("DISH_NOT_FOUND", "Dish not found.");
+  const [restaurant] = await db
+    .select()
+    .from(restaurants)
+    .where(eq(restaurants.id, dish.restaurantId))
+    .limit(1);
+  if (!restaurant) return guardrailRejection("RESTAURANT_NOT_FOUND", "Restaurant not found.");
+  if (!restaurant.isOpen) {
+    return guardrailRejection("RESTAURANT_CLOSED", "This restaurant is not accepting orders right now.");
+  }
+  const dietCheck = checkDietCompliance(user.diet, dish);
+  if (!dietCheck.allowed) {
+    return guardrailRejection("DIET_VIOLATION", dietCheck.reason || "Dish not allowed for your diet.");
+  }
+  const allergenCheck = checkAllergenCompliance(user.allergens, dish);
+  if (!allergenCheck.allowed) {
+    return guardrailRejection(
+      "ALLERGEN_VIOLATION",
+      `${allergenCheck.reason || "Contains a declared allergen"} (${allergenCheck.matched.join(", ")}).`
+    );
+  }
+
+  await db
+    .update(cartItems)
+    .set({ quantity, unitPrice: dish.price, updatedAt: new Date() })
+    .where(eq(cartItems.id, existing.id));
+  await db.update(carts).set({ updatedAt: new Date() }).where(eq(carts.id, cart.id));
+  return viewCartTool(user, {});
+}
+
+/** Remove a line from the authenticated user's cart (idempotent, user-scoped). */
+export async function removeCartItemTool(user: TGUser, args: { dishId?: unknown }) {
+  const dishId = typeof args?.dishId === "string" ? args.dishId.trim() : "";
+  if (!dishId) return guardrailRejection("INVALID_ARGS", "dishId is required.");
+  const [cart] = await db
+    .select()
+    .from(carts)
+    .where(eq(carts.userId, user.id))
+    .limit(1);
+  if (!cart) return viewCartTool(user, {});
+  const [existing] = await db
+    .select()
+    .from(cartItems)
+    .where(and(eq(cartItems.cartId, cart.id), eq(cartItems.dishId, dishId)))
+    .limit(1);
+  if (!existing) return viewCartTool(user, {});
+
+  await db.delete(cartItems).where(eq(cartItems.id, existing.id));
+  const remaining = await db
+    .select({ id: cartItems.id })
+    .from(cartItems)
+    .where(eq(cartItems.cartId, cart.id))
+    .limit(1);
+  await db
+    .update(carts)
+    .set({ updatedAt: new Date(), ...(remaining.length ? {} : { restaurantId: null }) })
+    .where(eq(carts.id, cart.id));
+  return viewCartTool(user, {});
+}
+
 /* ------------------------------------------------------------------ */
 /* view_cart                                                          */
 /* ------------------------------------------------------------------ */
@@ -846,6 +973,7 @@ export async function commitOrderWithConfirmation(
         id: orderRow.id,
         confirmationId: orderRow.confirmation_id,
         restaurantId: orderRow.restaurant_id,
+        restaurantName: restaurantRow.name,
         status: orderRow.status,
         totalAmount: Number(orderRow.total_amount),
         etaMinutes: Number(orderRow.eta_minutes),

@@ -5,8 +5,14 @@ import { users } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { createToken, publicUser, setAuthCookie } from "@/lib/auth";
 import { canonicalCityName, cityCoords, normalizeAllergens, VALID_DIETS } from "@/lib/cities";
+import { getIdempotencyKey, withIdempotency } from "@/lib/server/idempotency";
 
 export const dynamic = "force-dynamic";
+
+type SignupOutcome = {
+  status: number;
+  body: { error?: string; message?: string; token?: string; user?: unknown };
+};
 
 export async function POST(req: Request) {
   let body: Record<string, unknown>;
@@ -26,51 +32,76 @@ export async function POST(req: Request) {
   const budgetRaw = body.default_budget ?? body.defaultBudget ?? 500;
   const defaultBudget = typeof budgetRaw === "number" ? budgetRaw : Number(budgetRaw);
 
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return NextResponse.json({ error: "invalid_email", message: "A valid email is required." }, { status: 400 });
-  }
-  if (password.length < 8) {
-    return NextResponse.json({ error: "invalid_password", message: "Password must be at least 8 characters." }, { status: 400 });
-  }
-  if (!cityRaw) {
-    return NextResponse.json({ error: "invalid_city", message: "City is required." }, { status: 400 });
-  }
-  if (!(VALID_DIETS as readonly string[]).includes(diet)) {
-    return NextResponse.json({ error: "invalid_diet", message: `diet must be one of ${VALID_DIETS.join(", ")}` }, { status: 400 });
-  }
-  if (allergens === null) {
-    return NextResponse.json({ error: "invalid_allergens", message: "allergens must be an array of supported allergen names." }, { status: 400 });
-  }
-  if (!Number.isFinite(defaultBudget) || defaultBudget < 0 || defaultBudget > 100000) {
-    return NextResponse.json({ error: "invalid_budget", message: "default_budget must be a non-negative number." }, { status: 400 });
-  }
+  const idempotencyKey = getIdempotencyKey(req);
+  const outcome = await withIdempotency<SignupOutcome>(
+    "auth:signup",
+    idempotencyKey,
+    async () => {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return { status: 400, body: { error: "invalid_email", message: "A valid email is required." } };
+      }
+      if (password.length < 8) {
+        return { status: 400, body: { error: "invalid_password", message: "Password must be at least 8 characters." } };
+      }
+      if (!cityRaw) {
+        return { status: 400, body: { error: "invalid_city", message: "City is required." } };
+      }
+      if (!(VALID_DIETS as readonly string[]).includes(diet)) {
+        return {
+          status: 400,
+          body: { error: "invalid_diet", message: `diet must be one of ${VALID_DIETS.join(", ")}` },
+        };
+      }
+      if (allergens === null) {
+        return {
+          status: 400,
+          body: {
+            error: "invalid_allergens",
+            message: "allergens must be an array of supported allergen names.",
+          },
+        };
+      }
+      if (!Number.isFinite(defaultBudget) || defaultBudget < 0 || defaultBudget > 100000) {
+        return {
+          status: 400,
+          body: { error: "invalid_budget", message: "default_budget must be a non-negative number." },
+        };
+      }
 
-  const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
-  if (existing) {
-    return NextResponse.json({ error: "email_exists", message: "An account with this email already exists." }, { status: 409 });
+      const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
+      if (existing) {
+        return {
+          status: 409,
+          body: { error: "email_exists", message: "An account with this email already exists." },
+        };
+      }
+
+      const coords = cityCoords(cityRaw);
+      const passwordHash = await bcrypt.hash(password, 10);
+      const [user] = await db
+        .insert(users)
+        .values({
+          email,
+          passwordHash,
+          name: name || null,
+          city: canonicalCityName(cityRaw),
+          address,
+          lat: coords.lat,
+          lng: coords.lng,
+          diet: diet as any,
+          allergens,
+          defaultBudget: Math.floor(defaultBudget),
+          isEvalUser: false,
+        })
+        .returning();
+
+      const token = await createToken(user.id);
+      return { status: 201, body: { token, user: publicUser(user) } };
+    }
+  );
+
+  if (outcome.status === 201 && typeof outcome.body.token === "string") {
+    await setAuthCookie(outcome.body.token);
   }
-
-  const coords = cityCoords(cityRaw);
-  const passwordHash = await bcrypt.hash(password, 10);
-  const [user] = await db
-    .insert(users)
-    .values({
-      email,
-      passwordHash,
-      name: name || null,
-      city: canonicalCityName(cityRaw),
-      address,
-      lat: coords.lat,
-      lng: coords.lng,
-      diet: diet as any,
-      allergens,
-      defaultBudget: Math.floor(defaultBudget),
-      isEvalUser: false,
-    })
-    .returning();
-
-  const token = await createToken(user.id);
-  await setAuthCookie(token);
-
-  return NextResponse.json({ token, user: publicUser(user) }, { status: 201 });
+  return NextResponse.json(outcome.body, { status: outcome.status });
 }

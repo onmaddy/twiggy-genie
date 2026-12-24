@@ -103,7 +103,7 @@ export function ProfileDrawer({
         </div>
         <div>
           <Label>Allergens</Label>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-2">
             {SUPPORTED_ALLERGENS.map((a) => {
               const selected = allergens.includes(a);
               return (
@@ -113,7 +113,7 @@ export function ProfileDrawer({
                   onClick={() =>
                     setAllergens((prev) => (selected ? prev.filter((x) => x !== a) : [...prev, a]))
                   }
-                  className={`min-h-[36px] max-md:min-h-[44px] rounded-[var(--radius-pill)] border px-3 text-xs font-medium cursor-pointer ${
+                  className={`min-h-[36px] max-md:min-h-[44px] max-md:min-w-[44px] rounded-[var(--radius-pill)] border px-3 text-xs font-medium cursor-pointer ${
                     selected
                       ? "border-[var(--color-guardrail-border)] bg-[var(--color-guardrail-bg)] text-[var(--color-guardrail-text)]"
                       : "border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)]"

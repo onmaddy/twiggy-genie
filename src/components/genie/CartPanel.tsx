@@ -3,7 +3,10 @@
 import * as React from "react";
 import {
   Clock,
+  Loader2,
   MapPin,
+  Minus,
+  Plus,
   ReceiptText,
   RefreshCw,
   ShieldAlert,
@@ -13,20 +16,39 @@ import {
 import { Button, Card, Pill } from "@/components/ui/primitives";
 import { DishThumb } from "./DishThumb";
 import { FssaiMark } from "./FssaiMark";
-import { formatEta, inr } from "@/lib/utils";
-import type { CartState } from "@/lib/client-types";
+import { formatCountdown, formatEta, inr } from "@/lib/utils";
+import { formatAllergenLabel } from "@/lib/ui/dishMedia";
+import type { CartState, OrderPreview } from "@/lib/client-types";
+
+export type CartMutationResult = { ok: boolean; error?: string };
 
 export function CartPanel({
   cart,
   onRefresh,
   onCheckout,
+  activePreview = null,
+  onSetQuantity,
+  onRemoveItem,
+  onConfirmPreview,
+  confirming = false,
+  confirmError = null,
 }: {
   cart: CartState | null;
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<void>;
   onCheckout?: () => void;
+  activePreview?: OrderPreview | null;
+  onSetQuantity?: (dishId: string, quantity: number) => Promise<CartMutationResult>;
+  onRemoveItem?: (dishId: string) => Promise<CartMutationResult>;
+  onConfirmPreview?: (opts?: { confirmHighValue?: boolean }) => Promise<void> | void;
+  confirming?: boolean;
+  confirmError?: string | null;
 }) {
   const [busy, setBusy] = React.useState(false);
   const [bump, setBump] = React.useState(false);
+  const [pendingItem, setPendingItem] = React.useState<string | null>(null);
+  const [actionError, setActionError] = React.useState<string | null>(null);
+  const [highValueArmed, setHighValueArmed] = React.useState(false);
+  const [now, setNow] = React.useState(() => Date.now());
   const prevCountRef = React.useRef(cart?.itemCount ?? 0);
 
   React.useEffect(() => {
@@ -40,12 +62,61 @@ export function CartPanel({
     prevCountRef.current = count;
   }, [cart?.itemCount]);
 
+  React.useEffect(() => {
+    if (!activePreview) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [activePreview]);
+
+  const expiresMs = activePreview ? Date.parse(activePreview.expiresAt) : NaN;
+  const remainingMs = Number.isFinite(expiresMs) ? expiresMs - now : 0;
+  const previewActive = Boolean(activePreview && remainingMs > 0);
+  const previewExpired = Boolean(activePreview && remainingMs <= 0);
+  const previewTotal = activePreview?.totalAmount ?? 0;
+  const displayTotal = previewActive ? previewTotal : cart?.totalAmount ?? 0;
+  const highValue =
+    Boolean(cart?.requiresHighValueConfirm) ||
+    Boolean(activePreview?.requiresHighValueConfirm) ||
+    displayTotal > 2000;
+
+  React.useEffect(() => {
+    setHighValueArmed(false);
+  }, [activePreview?.confirmationId, cart?.totalAmount]);
+
+  React.useEffect(() => {
+    if (!previewActive) setHighValueArmed(false);
+  }, [previewActive]);
+
+  React.useEffect(() => {
+    setActionError(null);
+  }, [cart?.cart?.updatedAt]);
+
   async function refresh() {
     setBusy(true);
     try {
       await onRefresh();
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function updateQuantity(dishId: string, nextQty: number) {
+    if (pendingItem || confirming) return;
+    setActionError(null);
+    setPendingItem(dishId);
+    try {
+      const result =
+        nextQty <= 0
+          ? await onRemoveItem?.(dishId)
+          : await onSetQuantity?.(dishId, nextQty);
+      if (result && !result.ok) {
+        setActionError(result.error || "Could not update this item.");
+      }
+    } catch {
+      setActionError("Could not update this item.");
+    } finally {
+      setPendingItem(null);
     }
   }
 
@@ -58,6 +129,36 @@ export function CartPanel({
       !restaurantClosed &&
       onCheckout
   );
+  const canConfirm = Boolean(
+    previewActive &&
+      activePreview &&
+      !hasUnsafeItem &&
+      !restaurantClosed &&
+      !confirming &&
+      onConfirmPreview
+  );
+
+  async function handleFooterCta() {
+    if (previewActive) {
+      if (!canConfirm) return;
+      if (highValue && !highValueArmed) {
+        setHighValueArmed(true);
+        return;
+      }
+      await onConfirmPreview?.({ confirmHighValue: highValue && highValueArmed });
+      return;
+    }
+    if (previewExpired || !activePreview) {
+      if (!canCheckout) return;
+      onCheckout?.();
+    }
+  }
+
+  const ctaDisabled = previewActive
+    ? !canConfirm
+    : previewExpired
+    ? !canCheckout || !onCheckout
+    : !canCheckout;
 
   return (
     <Card className="flex h-full flex-col overflow-hidden shadow-[0_1px_2px_rgba(28,25,23,0.04),0_18px_44px_-32px_rgba(28,25,23,0.28)]">
@@ -154,50 +255,110 @@ export function CartPanel({
           </div>
 
           <div className="flex-1 divide-y divide-[var(--color-border-subtle)] overflow-y-auto px-4">
-            {cart.items.map((item) => (
-              <div key={item.cartItemId} className="flex items-start gap-3 py-3.5">
-                <DishThumb
-                  name={item.name}
-                  className="h-14 w-14 border border-[var(--color-border-subtle)]"
-                  iconSize={18}
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-start justify-between gap-2">
-                    <p className="text-sm font-medium leading-snug text-[var(--color-text-primary)]">
-                      {item.name}
-                    </p>
-                    <span className="shrink-0 font-mono text-sm font-semibold tabular-nums text-[var(--color-text-primary)]">
-                      {inr(item.lineTotal)}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                    <FssaiMark vegType={item.vegType} jainFriendly={item.jainFriendly} />
-                    <span className="font-mono text-[11px] tabular-nums text-[var(--color-text-muted)]">
-                      {item.quantity} × {inr(item.unitPrice)}
-                    </span>
-                    {item.spiceLevel > 0 && (
-                      <span className="rounded-full bg-[var(--color-warn-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--color-warn-text)]">
-                        Spice {item.spiceLevel}
+            {cart.items.map((item) => {
+              const itemPending = pendingItem === item.dishId;
+              return (
+                <div key={item.cartItemId} className="flex items-start gap-3 py-3.5">
+                  <DishThumb
+                    name={item.name}
+                    className="aspect-[4/3] w-[68px] border border-[var(--color-border-subtle)]"
+                    iconSize={18}
+                    showCaption
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-sm font-medium leading-snug text-[var(--color-text-primary)]">
+                        {item.name}
+                      </p>
+                      <span className="shrink-0 font-mono text-sm font-semibold tabular-nums text-[var(--color-text-primary)]">
+                        {inr(item.lineTotal)}
                       </span>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                      <FssaiMark vegType={item.vegType} jainFriendly={item.jainFriendly} />
+                      {Array.isArray(item.allergens) &&
+                        item.allergens.map((allergen) => (
+                          <span
+                            key={allergen}
+                            className="rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-1.5 py-0 text-[10px] font-medium text-[var(--color-text-secondary)]"
+                          >
+                            Contains {formatAllergenLabel(allergen)}
+                          </span>
+                        ))}
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void updateQuantity(item.dishId, item.quantity - 1)}
+                          disabled={pendingItem !== null || confirming}
+                          aria-label={
+                            item.quantity > 1
+                              ? `Decrease ${item.name} quantity`
+                              : `Remove ${item.name} from cart`
+                          }
+                          className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
+                        >
+                          {itemPending ? (
+                            <Loader2 size={13} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                          ) : (
+                            <Minus size={13} aria-hidden="true" />
+                          )}
+                        </button>
+                        <span
+                          className="min-w-[1.5rem] text-center font-mono text-xs font-semibold tabular-nums text-[var(--color-text-primary)]"
+                          aria-live="polite"
+                          aria-label={`${item.name} quantity ${item.quantity}`}
+                        >
+                          {item.quantity}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void updateQuantity(item.dishId, item.quantity + 1)}
+                          disabled={pendingItem !== null || confirming}
+                          aria-label={`Increase ${item.name} quantity`}
+                          className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
+                        >
+                          {itemPending ? (
+                            <Loader2 size={13} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                          ) : (
+                            <Plus size={13} aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                      <span className="font-mono text-[11px] tabular-nums text-[var(--color-text-muted)]">
+                        × {inr(item.unitPrice)}
+                      </span>
+                      {item.spiceLevel > 0 && (
+                        <span className="rounded-full bg-[var(--color-warn-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--color-warn-text)]">
+                          Spice {item.spiceLevel}
+                        </span>
+                      )}
+                    </div>
+                    {item.isSafeForUser ? (
+                      <p className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-[var(--color-veg-green)]">
+                        <ShieldCheck size={12} aria-hidden="true" />
+                        Matches your diet &amp; allergen profile
+                      </p>
+                    ) : (
+                      <p className="mt-2 inline-flex items-start gap-1.5 rounded-[var(--radius-button)] border border-[var(--color-guardrail-border)] bg-[var(--color-guardrail-bg)] px-2 py-1.5 text-[11px] leading-relaxed text-[var(--color-guardrail-text)]">
+                        <ShieldAlert size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
+                        Not compliant with your current profile — remove it before ordering.
+                      </p>
                     )}
                   </div>
-                  {item.isSafeForUser ? (
-                    <p className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-[var(--color-veg-green)]">
-                      <ShieldCheck size={12} aria-hidden="true" />
-                      Matches your diet &amp; allergen profile
-                    </p>
-                  ) : (
-                    <p className="mt-2 inline-flex items-start gap-1.5 rounded-[var(--radius-button)] border border-[var(--color-guardrail-border)] bg-[var(--color-guardrail-bg)] px-2 py-1.5 text-[11px] leading-relaxed text-[var(--color-guardrail-text)]">
-                      <ShieldAlert size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
-                      Not compliant with your current profile — swap before ordering.
-                    </p>
-                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <div className="border-t border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3.5">
+            {actionError && (
+              <p
+                role="alert"
+                className="mb-2.5 rounded-[var(--radius-button)] border border-[var(--color-guardrail-border)] bg-[var(--color-guardrail-bg)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--color-guardrail-text)]"
+              >
+                {actionError}
+              </p>
+            )}
             <dl className="space-y-1.5 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <dt className="text-[var(--color-text-secondary)]">
@@ -221,26 +382,110 @@ export function CartPanel({
                 </dd>
               </div>
             </dl>
-            {cart.requiresHighValueConfirm && (
-              <Pill className="mt-2.5 border border-[var(--color-warn-border)]/50 bg-[var(--color-warn-bg)] text-[var(--color-warn-text)]">
-                Above ₹2,000 — second confirmation required
-              </Pill>
+
+            {previewActive && (
+              <div
+                className="mt-3 flex items-center justify-between gap-2 rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2.5 py-2 text-[11px]"
+                role="timer"
+                aria-label={`Preview expires in ${formatCountdown(remainingMs)}`}
+              >
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--color-text-secondary)]">
+                  <Clock size={12} aria-hidden="true" />
+                  Preview hold
+                </span>
+                <span className="font-mono font-semibold tabular-nums text-[var(--color-brand-text)]">
+                  Expires in {formatCountdown(remainingMs)}
+                </span>
+              </div>
             )}
+            {previewExpired && (
+              <div
+                className="mt-3 flex items-center justify-between gap-2 rounded-[var(--radius-button)] border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-2.5 py-2 text-[11px] text-[var(--color-warn-text)]"
+                role="status"
+              >
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <Clock size={12} aria-hidden="true" />
+                  Preview expired
+                </span>
+                <span>Refresh for a new 5:00 hold</span>
+              </div>
+            )}
+
+            {highValue && (
+              <div
+                role="note"
+                className="mt-3 rounded-[var(--radius-button)] border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] p-3 text-[11px] leading-relaxed text-[var(--color-warn-text)]"
+              >
+                <p className="flex items-center gap-1.5 text-xs font-semibold">
+                  <ShieldAlert size={13} aria-hidden="true" />
+                  Above ₹2,000 — second confirmation required
+                </p>
+                <p className="mt-1">
+                  Your total is{" "}
+                  <span className="font-mono font-semibold tabular-nums">{inr(displayTotal)}</span>.
+                  To prevent accidental high-value orders, you must confirm twice: tap{" "}
+                  <strong>Confirm &amp; Place Order</strong> once to arm, then tap it again to
+                  place the order.
+                </p>
+                {previewActive && highValueArmed && (
+                  <p className="mt-1.5 font-semibold" role="status">
+                    Second confirmation armed — tap &ldquo;Confirm &amp; Place Order&rdquo; again to
+                    place {inr(displayTotal)}.
+                  </p>
+                )}
+              </div>
+            )}
+
             <Button
               type="button"
               className="mt-3 w-full"
-              onClick={() => onCheckout?.()}
-              disabled={!canCheckout}
-              aria-label="Preview order in chat"
+              onClick={() => void handleFooterCta()}
+              disabled={ctaDisabled}
+              aria-label={
+                previewActive
+                  ? `Confirm and place order for ${inr(previewTotal)}`
+                  : previewExpired
+                  ? "Refresh expired order preview"
+                  : "Preview order in chat"
+              }
             >
-              <ReceiptText size={15} aria-hidden="true" />
-              Preview order
+              {confirming && previewActive ? (
+                <>
+                  <Loader2 size={15} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                  Placing order…
+                </>
+              ) : (
+                <>
+                  {previewActive ? (
+                    <ShieldCheck size={15} aria-hidden="true" />
+                  ) : (
+                    <ReceiptText size={15} aria-hidden="true" />
+                  )}
+                  {previewActive
+                    ? `Confirm & Place Order (${inr(previewTotal)})`
+                    : previewExpired
+                    ? "Refresh preview"
+                    : "Preview order"}
+                </>
+              )}
             </Button>
+            {confirmError && (
+              <p
+                role="alert"
+                className="mt-2 rounded-[var(--radius-button)] border border-[var(--color-guardrail-border)] bg-[var(--color-guardrail-bg)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--color-guardrail-text)]"
+              >
+                {confirmError}
+              </p>
+            )}
             <p className="mt-1.5 text-center text-[11px] leading-relaxed text-[var(--color-text-muted)]">
               {hasUnsafeItem
-                ? "Swap unsafe items before previewing your order."
+                ? "Remove unsafe items before previewing your order."
                 : restaurantClosed
                 ? "This restaurant is closed right now — ordering is disabled."
+                : previewActive
+                ? "Single-use confirmation is held for 5:00. Itemized totals, address, and ETA are shown in chat."
+                : previewExpired
+                ? "The 5:00 preview window expired — refresh the preview to confirm."
                 : "Itemized totals, delivery address, and ETA are confirmed in chat before placing."}
             </p>
           </div>

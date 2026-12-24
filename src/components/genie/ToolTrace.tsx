@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { BadgeCheck, CheckCircle2, ChevronDown, ChevronRight, Plus, ShieldAlert } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronRight, Minus, Plus, ShieldAlert } from "lucide-react";
 import { Button, Pill } from "@/components/ui/primitives";
 import { DishThumb } from "./DishThumb";
 import { cn, compactDuration, formatEta, inr } from "@/lib/utils";
@@ -194,28 +194,67 @@ export function ToolTracePill({
   );
 }
 
+type CartMutationOutcome = { ok: boolean; error?: string };
+
 /** Compact grounded dish card from verified get_menu data. */
 export function DishRecommendationCard({
   dish,
-  profileAllergens,
   disabled,
-  onAdd,
+  cartQuantity = 0,
+  onAddDish,
+  onSetQuantity,
+  onRemoveItem,
 }: {
   dish: DishRecommendation;
-  profileAllergens: string[];
   disabled?: boolean;
-  onAdd: (dishName: string) => void;
+  cartQuantity?: number;
+  onAddDish?: (dishId: string) => Promise<CartMutationOutcome>;
+  onSetQuantity?: (dishId: string, quantity: number) => Promise<CartMutationOutcome>;
+  onRemoveItem?: (dishId: string) => Promise<CartMutationOutcome>;
 }) {
   const spice = Math.max(0, Math.min(5, Math.round(dish.spiceLevel ?? 0)));
-  const safeLabels = profileAllergens.slice(0, 2).map(formatAllergenLabel);
+  const actualAllergens = React.useMemo(
+    () =>
+      Array.isArray(dish.allergens)
+        ? Array.from(
+            new Set(
+              dish.allergens
+                .map((a) => (typeof a === "string" ? a.trim() : ""))
+                .filter((a) => a.length > 0)
+            )
+          )
+        : [],
+    [dish.allergens]
+  );
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+
+  async function mutate(
+    fn: (() => Promise<CartMutationOutcome>) | undefined
+  ) {
+    if (!fn || busy || disabled) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await fn();
+      if (!result.ok) setError(result.error || "Could not update your cart.");
+    } catch {
+      setError("Could not update your cart.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
-    <article className="flex items-center gap-3 rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-2.5 transition-[transform,border-color,box-shadow] duration-150 ease-out hover:-translate-y-px hover:border-[var(--color-border-strong)] hover:shadow-[0_4px_14px_-8px_rgba(28,25,23,0.22)] motion-reduce:transition-none motion-reduce:hover:translate-y-0">
-      <DishThumb
-        name={dish.name}
-        className="h-16 w-16 border border-[var(--color-border-subtle)] sm:h-[68px] sm:w-[68px]"
-        iconSize={22}
-      />
+    <article className="flex items-start gap-3 rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-2.5 transition-[transform,border-color,box-shadow] duration-150 ease-out hover:-translate-y-px hover:border-[var(--color-border-strong)] hover:shadow-[0_4px_14px_-8px_rgba(28,25,23,0.22)] motion-reduce:transition-none motion-reduce:hover:translate-y-0">
+      <div className="w-[100px] shrink-0 sm:w-[116px]">
+        <DishThumb
+          name={dish.name}
+          className="aspect-[4/3] w-full border border-[var(--color-border-subtle)]"
+          iconSize={22}
+          showCaption
+        />
+      </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
@@ -229,17 +268,14 @@ export function DishRecommendationCard({
                   jainFriendly={Boolean(dish.jainFriendly)}
                 />
               )}
-              {dish.allergens && dish.allergens.length > 0 ? (
-                <Pill className="border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-1.5 py-0 text-[10px] text-[var(--color-text-secondary)]">
-                  Contains {dish.allergens.slice(0, 2).map(formatAllergenLabel).join(", ")}
+              {actualAllergens.map((allergen) => (
+                <Pill
+                  key={allergen}
+                  className="border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-1.5 py-0 text-[10px] text-[var(--color-text-secondary)]"
+                >
+                  Contains {formatAllergenLabel(allergen)}
                 </Pill>
-              ) : null}
-              {safeLabels.length > 0 ? (
-                <Pill className="bg-[var(--color-veg-tint)] px-1.5 py-0 text-[10px] text-[var(--color-veg-green)]">
-                  <BadgeCheck size={11} aria-hidden="true" />
-                  No {safeLabels.join(", ")}
-                </Pill>
-              ) : null}
+              ))}
             </div>
           </div>
           {dish.price != null && (
@@ -278,19 +314,76 @@ export function DishRecommendationCard({
               ETA {formatEta(dish.etaMinutes)}
             </span>
           )}
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="ml-auto border-[var(--color-brand-primary)]/30 bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-text)] hover:bg-[var(--color-bg-accent-tint)]/70"
-            onClick={() => onAdd(dish.name)}
-            disabled={disabled}
-            aria-label={`Add ${dish.name} to cart`}
-          >
-            <Plus size={13} aria-hidden="true" />
-            Add
-          </Button>
+          {cartQuantity > 0 ? (
+            <div className="ml-auto inline-flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  void mutate(() =>
+                    cartQuantity > 1 && onSetQuantity
+                      ? onSetQuantity(dish.id, cartQuantity - 1)
+                      : (onRemoveItem?.(dish.id) ?? Promise.resolve({ ok: false }))
+                  )
+                }
+                disabled={disabled || busy}
+                aria-label={
+                  cartQuantity > 1
+                    ? `Decrease ${dish.name} quantity`
+                    : `Remove ${dish.name} from cart`
+                }
+                className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
+              >
+                <Minus size={13} aria-hidden="true" />
+              </button>
+              <span
+                className="min-w-[1.25rem] text-center font-mono text-xs font-semibold tabular-nums text-[var(--color-text-primary)]"
+                aria-live="polite"
+                aria-label={`${cartQuantity} in cart`}
+              >
+                {cartQuantity}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  void mutate(() =>
+                    onSetQuantity
+                      ? onSetQuantity(dish.id, cartQuantity + 1)
+                      : Promise.resolve({ ok: false })
+                  )
+                }
+                disabled={disabled || busy}
+                aria-label={`Increase ${dish.name} quantity`}
+                className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
+              >
+                <Plus size={13} aria-hidden="true" />
+              </button>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="ml-auto border-[var(--color-brand-primary)]/30 bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-text)] hover:bg-[var(--color-bg-accent-tint)]/70"
+              onClick={() =>
+                void mutate(() =>
+                  onAddDish
+                    ? onAddDish(dish.id)
+                    : Promise.resolve({ ok: false, error: "Cart is unavailable." })
+                )
+              }
+              disabled={disabled || busy}
+              aria-label={`Add ${dish.name} to cart`}
+            >
+              <Plus size={13} aria-hidden="true" />
+              {busy ? "Adding…" : "Add"}
+            </Button>
+          )}
         </div>
+        {error && (
+          <p role="status" className="mt-1.5 text-[11px] leading-snug text-[var(--color-guardrail-text)]">
+            {error}
+          </p>
+        )}
       </div>
     </article>
   );

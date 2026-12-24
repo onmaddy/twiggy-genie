@@ -1,10 +1,13 @@
 "use client";
 
 import * as React from "react";
-import { CheckCircle2, Loader2, Radio, X, XCircle } from "lucide-react";
+import { CheckCircle2, Clock, Loader2, Radio, X, XCircle } from "lucide-react";
 import { Button, Card, Pill } from "@/components/ui/primitives";
-import { formatEta, inr } from "@/lib/utils";
+import { formatCountdown, formatEta, inr } from "@/lib/utils";
+import { postWithIdempotency } from "@/lib/http-client";
 import type { OrderCancelledInfo, OrderStreamStatus } from "@/lib/client-types";
+
+const GRACE_CANCEL_WINDOW_MS = 60_000;
 
 const STEPS = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"] as const;
 const LABELS: Record<string, string> = {
@@ -18,11 +21,13 @@ const LABELS: Record<string, string> = {
 
 export function OrderTracker({
   orderId,
+  createdAt,
   initialCancelled = false,
   onCancelled,
   onDismiss,
 }: {
   orderId: string;
+  createdAt?: string;
   initialCancelled?: boolean;
   onCancelled?: (info: OrderCancelledInfo) => void;
   onDismiss?: () => void;
@@ -30,8 +35,21 @@ export function OrderTracker({
   const [status, setStatus] = React.useState<OrderStreamStatus | null>(null);
   const [cancelBusy, setCancelBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [now, setNow] = React.useState(() => Date.now());
+  const mountAtRef = React.useRef(Date.now());
   const onCancelledRef = React.useRef(onCancelled);
   const notifiedCancelRef = React.useRef(false);
+
+  const graceDeadline = React.useMemo(() => {
+    const parsed = createdAt ? Date.parse(createdAt) : NaN;
+    const base = Number.isFinite(parsed) ? parsed : mountAtRef.current;
+    return base + GRACE_CANCEL_WINDOW_MS;
+  }, [createdAt]);
+
+  React.useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   React.useEffect(() => {
     onCancelledRef.current = onCancelled;
@@ -100,9 +118,11 @@ export function OrderTracker({
     setCancelBusy(true);
     setError(null);
     try {
-      const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/cancel`, {
-        method: "POST",
-      });
+      const { res } = await postWithIdempotency(
+        `/api/orders/${encodeURIComponent(orderId)}/cancel`,
+        {},
+        { scope: "cancel-order" }
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.message || "Could not cancel order.");
@@ -136,7 +156,10 @@ export function OrderTracker({
   const isCancelled = current === "CANCELLED";
   const isDelivered = current === "DELIVERED";
   const isTerminal = isCancelled || isDelivered;
-  const canCancel = current === "PLACED" || current === "ACCEPTED";
+  const graceRemainingMs = Math.max(0, graceDeadline - now);
+  const withinGrace = graceRemainingMs > 0;
+  const canCancel =
+    (current === "PLACED" || current === "ACCEPTED") && withinGrace;
   const cancelling = cancelBusy && !isCancelled;
   const stepIndex = STEPS.indexOf(current as (typeof STEPS)[number]);
 
@@ -254,6 +277,22 @@ export function OrderTracker({
                 </span>
               </>
             )}
+            {!isTerminal && (current === "PLACED" || current === "ACCEPTED") && withinGrace && (
+              <span
+                role="timer"
+                aria-label={`Grace cancel window ${formatCountdown(graceRemainingMs)} remaining`}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-2.5 py-1 font-mono text-[11px] font-medium tabular-nums text-[var(--color-warn-text)]"
+              >
+                <Clock size={11} aria-hidden="true" />
+                Grace cancel {formatCountdown(graceRemainingMs)}
+              </span>
+            )}
+            {!isTerminal && (current === "PLACED" || current === "ACCEPTED") && !withinGrace && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-muted)]">
+                <Clock size={11} aria-hidden="true" />
+                Grace window ended
+              </span>
+            )}
             {canCancel && (
               <Button
                 size="sm"
@@ -276,7 +315,11 @@ export function OrderTracker({
         </>
       )}
 
-      {error && <p className="mt-2 text-xs text-[var(--color-guardrail-text)]">{error}</p>}
+      {error && (
+        <p role="alert" className="mt-2 text-xs text-[var(--color-guardrail-text)]">
+          {error}
+        </p>
+      )}
     </Card>
   );
 }
