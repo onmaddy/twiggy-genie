@@ -201,32 +201,37 @@ export function CartPanel({
       </div>
 
       {!cart || cart.items.length === 0 ? (
-        <div className="flex flex-1 flex-col items-center justify-center px-6 py-10 text-center">
-          <span className="flex h-14 w-14 items-center justify-center rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] text-[var(--color-brand-primary)]">
-            <ShoppingBag size={22} aria-hidden="true" />
+        <div className="flex flex-1 flex-col justify-center px-5 py-8">
+          <span
+            className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)]"
+            aria-hidden="true"
+          >
+            <ShoppingBag size={17} />
           </span>
-          <p className="mt-3 font-display text-base font-semibold text-[var(--color-text-primary)]">
+          <p className="mt-3 font-display text-[15px] font-semibold tracking-tight text-[var(--color-text-primary)]">
             Your cart is empty
           </p>
-          <p className="mt-1 max-w-[28ch] text-xs leading-relaxed text-[var(--color-text-muted)]">
-            Ask Genie for a dish. Safe picks land here instantly with diet &amp; allergen checks
-            applied.
+          <p className="mt-1 text-xs leading-relaxed text-[var(--color-text-muted)]">
+            Tell Genie what you&apos;re craving. Fresh picks land here with live INR totals.
           </p>
-          <ol className="mt-4 w-full max-w-[230px] space-y-1.5 text-left">
+          <ol className="mt-5 border-t border-[var(--color-border-subtle)]">
             {["Tell Genie what you crave", "Review totals & ETA", "Confirm once to place"].map(
               (step, i) => (
                 <li
                   key={step}
-                  className="flex items-center gap-2 rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-2.5 py-2 text-[11px] text-[var(--color-text-secondary)]"
+                  className="flex items-baseline gap-3 border-b border-[var(--color-border-subtle)] py-2.5"
                 >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--color-bg-surface)] font-mono text-[10px] font-semibold text-[var(--color-brand-text)]">
-                    {i + 1}
+                  <span className="w-5 shrink-0 font-mono text-[10px] font-semibold tabular-nums text-[var(--color-brand-text)]">
+                    0{i + 1}
                   </span>
-                  {step}
+                  <span className="text-xs text-[var(--color-text-secondary)]">{step}</span>
                 </li>
               )
             )}
           </ol>
+          <p className="mt-3 text-[11px] text-[var(--color-text-muted)]">
+            Totals stay editable until you confirm.
+          </p>
         </div>
       ) : (
         <>

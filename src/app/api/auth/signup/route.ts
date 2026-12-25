@@ -5,6 +5,7 @@ import { users } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { createToken, publicUser, setAuthCookie } from "@/lib/auth";
 import { canonicalCityName, cityCoords, normalizeAllergens, VALID_DIETS } from "@/lib/cities";
+import { isValidEmail, normalizeEmail } from "@/lib/email";
 import { getIdempotencyKey, withIdempotency } from "@/lib/server/idempotency";
 
 export const dynamic = "force-dynamic";
@@ -29,7 +30,7 @@ export async function POST(req: Request) {
   }
   const body = raw as Record<string, unknown>;
 
-  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const email = normalizeEmail(body.email);
   const password = typeof body.password === "string" ? body.password : "";
   const name = typeof body.name === "string" ? body.name.trim() : null;
   const cityRaw = typeof body.city === "string" ? body.city.trim() : "";
@@ -49,8 +50,14 @@ export async function POST(req: Request) {
     "auth:signup",
     idempotencyKey,
     async () => {
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        return { status: 400, body: { error: "invalid_email", message: "A valid email is required." } };
+      if (!isValidEmail(email)) {
+        return {
+          status: 400,
+          body: {
+            error: "invalid_email",
+            message: "Enter a valid email address, like you@example.com.",
+          },
+        };
       }
       if (password.length < 8) {
         return { status: 400, body: { error: "invalid_password", message: "Password must be at least 8 characters." } };

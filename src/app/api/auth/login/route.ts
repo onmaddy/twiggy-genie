@@ -4,10 +4,9 @@ import { db } from "@/db";
 import { users } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { createToken, publicUser, setAuthCookie } from "@/lib/auth";
+import { isValidEmail, normalizeEmail } from "@/lib/email";
 
 export const dynamic = "force-dynamic";
-
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export async function POST(req: Request) {
   let raw: unknown;
@@ -24,13 +23,16 @@ export async function POST(req: Request) {
   }
   const body = raw as Record<string, unknown>;
 
-  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const email = normalizeEmail(body.email);
   const password = typeof body.password === "string" ? body.password : "";
   if (!email || !password) {
     return NextResponse.json({ error: "invalid_credentials", message: "Email and password are required." }, { status: 400 });
   }
-  if (!EMAIL_RE.test(email)) {
-    return NextResponse.json({ error: "invalid_email", message: "A valid email is required." }, { status: 400 });
+  if (!isValidEmail(email)) {
+    return NextResponse.json(
+      { error: "invalid_email", message: "Enter a valid email address, like you@example.com." },
+      { status: 400 }
+    );
   }
 
   const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);

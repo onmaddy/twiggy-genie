@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 @theme {
-  --color-bg-canvas: #FAF8F5;
+  --color-bg-canvas: #F7F5F2;
   --color-bg-surface: #FFFFFF;
   --color-bg-subtle: #F3EFEA;
   --color-bg-accent-tint: #FFF2EB;

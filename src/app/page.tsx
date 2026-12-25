@@ -40,11 +40,17 @@ import type {
 const CART_REFRESH_TOOLS = new Set(["add_to_cart", "preview_order", "place_order", "cancel_order"]);
 const ORDER_REFRESH_TOOLS = new Set(["place_order", "cancel_order"]);
 const SHEET_DISMISS_PX = 90;
+const HEADER_PILL_BASE =
+  "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[11px] font-semibold shadow-[0_1px_1px_rgba(28,25,23,0.04)] transition-[border-color,background-color,color,box-shadow,transform] duration-150 ease-out hover:-translate-y-px hover:shadow-[0_5px_12px_-8px_rgba(28,25,23,0.35)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] active:translate-y-0 motion-reduce:transition-none motion-reduce:hover:translate-y-0";
+const HEADER_PILL_NEUTRAL =
+  "border-[var(--color-border-strong)]/75 bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] hover:border-[var(--color-brand-primary)]/55 hover:bg-[var(--color-bg-accent-tint)] hover:text-[var(--color-brand-text)]";
 const DIET_PILL: Record<string, string> = {
-  veg: "border-[var(--color-veg-tint)] bg-[var(--color-veg-tint)] text-[var(--color-veg-green)]",
-  jain: "border-[var(--color-jain-tint)] bg-[var(--color-jain-tint)] text-[var(--color-jain-teal)]",
-  eggetarian: "border-[var(--color-egg-tint)] bg-[var(--color-egg-tint)] text-[var(--color-egg-amber)]",
-  nonveg: "border-[var(--color-nonveg-tint)] bg-[var(--color-nonveg-tint)] text-[var(--color-nonveg-brown)]",
+  veg: "border-[var(--color-veg-green)]/30 bg-[var(--color-veg-tint)] text-[var(--color-veg-green)] hover:border-[var(--color-veg-green)]/60",
+  jain: "border-[var(--color-jain-teal)]/30 bg-[var(--color-jain-tint)] text-[var(--color-jain-teal)] hover:border-[var(--color-jain-teal)]/60",
+  eggetarian:
+    "border-[var(--color-egg-amber)]/30 bg-[var(--color-egg-tint)] text-[var(--color-egg-amber)] hover:border-[var(--color-egg-amber)]/60",
+  nonveg:
+    "border-[var(--color-nonveg-brown)]/30 bg-[var(--color-nonveg-tint)] text-[var(--color-nonveg-brown)] hover:border-[var(--color-nonveg-brown)]/60",
 };
 
 export default function Home() {
@@ -548,7 +554,7 @@ export default function Home() {
 
   return (
     <div className="flex min-h-screen flex-col bg-[var(--color-bg-canvas)] pb-[78px] lg:pb-0">
-      <header className="sticky top-0 z-30 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]/95 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+      <header className="sticky top-0 z-30 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
         <div className="mx-auto flex h-[56px] w-full max-w-[1440px] items-center gap-2.5 px-4 sm:gap-3 lg:px-6">
           <span className="flex shrink-0 items-center gap-2.5">
             <span
@@ -562,28 +568,57 @@ export default function Home() {
             </span>
           </span>
           <span className="ml-1 hidden items-center gap-1.5 md:flex">
-            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-secondary)]">
+            <button
+              type="button"
+              onClick={() => setProfileOpen(true)}
+              title="Change city"
+              aria-label={`City filter: ${user.city}. Edit preferences`}
+              className={`${HEADER_PILL_BASE} ${HEADER_PILL_NEUTRAL}`}
+            >
               <MapPin size={11} className="text-[var(--color-brand-primary)]" aria-hidden="true" />
               {user.city}
-            </span>
-            <span
-              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold capitalize ${
-                DIET_PILL[user.diet] ?? DIET_PILL.veg
-              }`}
+            </button>
+            <button
+              type="button"
+              onClick={() => setProfileOpen(true)}
+              title="Change diet"
+              aria-label={`Diet filter: ${user.diet}. Edit preferences`}
+              className={`${HEADER_PILL_BASE} ${DIET_PILL[user.diet] ?? DIET_PILL.veg} capitalize`}
             >
+              <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
               {user.diet}
-            </span>
-            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-secondary)]">
+            </button>
+            <button
+              type="button"
+              onClick={() => setProfileOpen(true)}
+              title="Change budget"
+              aria-label={`Budget filter: ${inr(user.defaultBudget)}. Edit preferences`}
+              className={`${HEADER_PILL_BASE} ${HEADER_PILL_NEUTRAL}`}
+            >
               <Wallet size={12} className="text-[var(--color-brand-primary)]" aria-hidden="true" />
               Budget{" "}
-              <span className="font-mono tabular-nums text-[var(--color-text-primary)]">
+              <span className="font-mono font-semibold tabular-nums text-[var(--color-text-primary)]">
                 {inr(user.defaultBudget)}
               </span>
-            </span>
-            <span className="hidden items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-secondary)] lg:inline-flex">
-              <ShieldCheck size={12} className="text-[var(--color-brand-primary)]" aria-hidden="true" />
-              {user.allergens.length ? user.allergens.join(", ") : "no allergens"}
-            </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setProfileOpen(true)}
+              title="Change allergens"
+              aria-label={`Allergen filter: ${
+                user.allergens.length ? user.allergens.join(", ") : "none"
+              }. Edit preferences`}
+              className={`${HEADER_PILL_BASE} ${HEADER_PILL_NEUTRAL} hidden lg:inline-flex`}
+            >
+              <ShieldCheck
+                size={12}
+                className="text-[var(--color-brand-primary)]"
+                aria-hidden="true"
+              />
+              <span className="max-w-[180px] truncate">
+                {user.allergens.length ? user.allergens.join(", ") : "No allergens"}
+              </span>
+            </button>
           </span>
           <div className="ml-auto flex items-center gap-2">
             <Button

@@ -18,9 +18,9 @@ import { Button, Card, Input, Label, Select } from "@/components/ui/primitives";
 import { SUPPORTED_ALLERGENS, VALID_DIETS } from "@/lib/cities";
 import { inr } from "@/lib/utils";
 import { postWithIdempotency } from "@/lib/http-client";
+import { isValidEmail, normalizeEmail } from "@/lib/email";
 import type { UserProfile } from "@/lib/client-types";
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"];
 
 const HERO_PHOTOS = [
@@ -109,13 +109,13 @@ export function AuthScreen({ onAuth }: { onAuth: (user: UserProfile) => void }) 
     setError(null);
     setErrorField(null);
 
-    const cleanEmail = email.trim().toLowerCase();
-    if (mode === "signup" || mode === "login") setEmail(cleanEmail);
+    const cleanEmail = normalizeEmail(email);
+    setEmail(cleanEmail);
     if (!cleanEmail) {
       fail("Enter your email address.", "email");
       return;
     }
-    if (!EMAIL_RE.test(cleanEmail)) {
+    if (!isValidEmail(cleanEmail)) {
       fail("Enter a valid email address, like you@example.com.", "email");
       return;
     }
@@ -230,8 +230,8 @@ export function AuthScreen({ onAuth }: { onAuth: (user: UserProfile) => void }) 
 
           <div className="mt-8 lg:mt-0">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-white/25 bg-white/10 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.18em] text-white sm:text-[11px]">
-              <ShieldCheck size={12} aria-hidden="true" />
-              Safe by default
+              <Sparkles size={12} aria-hidden="true" />
+              Fresh picks, delivered
             </span>
             <h1 className="mt-3 max-w-[13ch] font-display text-[2.1rem] font-bold leading-[1.04] tracking-tight text-white sm:text-5xl xl:text-[3.5rem]">
               Craving something great?
