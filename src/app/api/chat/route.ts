@@ -1,7 +1,12 @@
 import { getAuthUser } from "@/lib/auth";
 import { buildAgentSystemPrompt } from "@/lib/agent/systemPrompt";
 import { buildAgentContext, getPendingConfirmationForUser } from "@/lib/agent/context";
-import { classifyOrderFlowIntent, type OrderFlowIntent } from "@/lib/agent/orderFlow";
+import {
+  classifyCancelIntent,
+  classifyOrderFlowIntent,
+  type CancelIntent,
+  type OrderFlowIntent,
+} from "@/lib/agent/orderFlow";
 import {
   getProviderChain,
   isFallbackError,
@@ -23,7 +28,12 @@ import {
   type PriorMenuDish,
 } from "@/lib/agent/followup";
 import { executeBoundTool, TOOL_NAMES, summarizeArgs, type ToolName } from "@/lib/agent/tools";
-import { guardrailRejection, stripDietaryWords } from "@/lib/commerce/service";
+import {
+  getLatestOrderForUser,
+  getOrderByShortIdForUser,
+  guardrailRejection,
+  stripDietaryWords,
+} from "@/lib/commerce/service";
 import { sanitizeUntrustedText } from "@/lib/commerce/guardrails";
 import type { DishRecommendation } from "@/lib/client-types";
 
@@ -151,6 +161,24 @@ function hasPhantomClaim(text: string, successes: SuccessfulAction[]): boolean {
   return false;
 }
 
+/** Trim redundant history tokens, especially on deterministic follow-up turns. */
+function trimHistoryForLlm(
+  history: IncomingMessage[],
+  opts: { followUp?: boolean } = {}
+): IncomingMessage[] {
+  const maxMessages = opts.followUp ? 6 : 12;
+  const maxAssistantChars = opts.followUp ? 480 : 1200;
+  return history.slice(-maxMessages).map((m) => {
+    if (m.role === "assistant" && m.content.length > maxAssistantChars) {
+      return {
+        role: m.role,
+        content: `${m.content.slice(0, maxAssistantChars).trimEnd()}…`,
+      };
+    }
+    return m;
+  });
+}
+
 /** Normalized cache key for get_menu within a single chat turn. */
 function menuCacheKey(args: Record<string, unknown>): string {
   const normalized: Record<string, unknown> = {};
@@ -274,11 +302,15 @@ export async function POST(req: Request) {
     : emptyCartFollowupFastPath
     ? "empty_cart_followup"
     : undefined;
-  let orderFlowIntent = fastPath
+  const cancelIntent = fastPath
     ? null
-    : classifyOrderFlowIntent(latestUserText, prevAssistantMsg);
+    : classifyCancelIntent(latestUserText, prevAssistantMsg);
+  let orderFlowIntent =
+    fastPath || cancelIntent
+      ? null
+      : classifyOrderFlowIntent(latestUserText, prevAssistantMsg);
   const followupPlan =
-    fastPath || orderFlowIntent
+    fastPath || cancelIntent || orderFlowIntent
       ? null
       : resolveFollowupPlan(user.id, latestUserText, prevAssistantMsg, body.priorTurn);
   // "order it" with no referenced dish acts on the current cart (falls back to
@@ -411,23 +443,42 @@ export async function POST(req: Request) {
         return `Orders above ₹2,000 require a second explicit confirmation${totalText}. Reply "yes, confirm this order above ₹2,000" or tap Confirm & Place Order twice in Live Cart to place it. Your order has not been placed yet.`;
       };
       const formatPlacedReply = (
-        order: Record<string, any> | null | undefined,
-        previewFallback: Record<string, any> | null
+        order: Record<string, any> | null | undefined
       ): string => {
+        if (!order || typeof order.id !== "string" || !order.id) {
+          return "Order confirmed. Check Live Orders for the committed receipt.";
+        }
         const restaurantName =
-          cleanOrderLabel(order?.restaurantName, 120) ||
-          cleanOrderLabel(previewFallback?.restaurant?.name, 120) ||
-          "your restaurant";
-        const rawTotal = Number(
-          order?.totalAmount ?? previewFallback?.totalAmount ?? 0
-        );
+          cleanOrderLabel(order.restaurantName, 120) || "your restaurant";
+        const rawTotal = Number(order.totalAmount);
         const total = Number.isFinite(rawTotal) ? rawTotal : 0;
-        const orderId = typeof order?.id === "string" ? order.id : "";
-        const eta = Number(order?.etaMinutes ?? 0);
-        const shortId = orderId ? ` Order #${orderId.slice(0, 8)} confirmed.` : " Order confirmed.";
+        const eta = Number(order.etaMinutes ?? 0);
+        const shortId = ` Order #${order.id.slice(0, 8)} confirmed.`;
         const etaPart =
           Number.isFinite(eta) && eta > 0 ? ` ETA ${Math.round(eta)} min.` : "";
-        return `Order placed at ${restaurantName} — ${inr(total)}.${shortId}${etaPart}`;
+        const rawItems = Array.isArray(order.items) ? order.items : [];
+        const itemLines: string[] = [];
+        for (const entry of rawItems.slice(0, 20)) {
+          if (!entry || typeof entry !== "object") continue;
+          const item = entry as Record<string, any>;
+          const name = cleanOrderLabel(item.name, 120);
+          if (!name) continue;
+          const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
+          const lineRaw = Number(item.lineTotal);
+          const lineTotal = Number.isFinite(lineRaw)
+            ? lineRaw
+            : (Number(item.unitPrice) || 0) * qty;
+          const unitPrice = Number(item.unitPrice);
+          itemLines.push(
+            `- ${qty} × ${name} — ${inr(lineTotal)}${
+              Number.isFinite(unitPrice) && qty > 1
+                ? ` (${inr(unitPrice)} each)`
+                : ""
+            }`
+          );
+        }
+        const header = `Order placed at ${restaurantName} — ${inr(total)}.${shortId}${etaPart}`;
+        return itemLines.length ? `${header}\n\n${itemLines.join("\n")}` : header;
       };
       const recommendationsFor = (
         ctx: PriorMenuContext,
@@ -998,7 +1049,7 @@ export async function POST(req: Request) {
             return `I couldn't place your order: ${err.message} (${err.code}). Your cart is unchanged.`;
           }
           stateChangedInTurn = true;
-          return formatPlacedReply((placeCall.rawResult as any)?.order, rawPreview);
+          return formatPlacedReply((placeCall.rawResult as any)?.order);
         }
 
         // "confirm" / "confirm_high_value": reuse the pending single-use
@@ -1034,7 +1085,44 @@ export async function POST(req: Request) {
           return `I couldn't place your order: ${err.message} (${err.code}). Your cart is unchanged.`;
         }
         stateChangedInTurn = true;
-        return formatPlacedReply((placeCall.rawResult as any)?.order, null);
+        return formatPlacedReply((placeCall.rawResult as any)?.order);
+      };
+
+      /**
+       * Deterministic cancel fast path: cancels the latest order for this
+       * authenticated user (or an explicitly named order/confirmation id)
+       * through the exact cancel_order guardrail handler.
+       */
+      const runDeterministicCancel = async (
+        intent: CancelIntent
+      ): Promise<string> => {
+        const args: Record<string, unknown> = {};
+        if (intent.orderId) args.orderId = intent.orderId;
+        else if (intent.confirmationId) args.confirmationId = intent.confirmationId;
+        else if (intent.shortOrderId) {
+          const resolved = await getOrderByShortIdForUser(user.id, intent.shortOrderId);
+          if (resolved.ambiguous) {
+            return `More than one order matches #${intent.shortOrderId}. Please share the full order id.`;
+          }
+          if (!resolved.order) {
+            return `I couldn't find order #${intent.shortOrderId} for your account.`;
+          }
+          args.orderId = resolved.order.id;
+        } else {
+          const latest = await getLatestOrderForUser(user.id);
+          if (!latest) return "You don't have any orders to cancel yet.";
+          args.orderId = latest.id;
+        }
+        const call = await executeBoundTool(user, "cancel_order", args);
+        send(call.trace);
+        if (call.trace.isError) {
+          const err = parseToolError(call.resultText);
+          return `I couldn't cancel that order: ${err.message} (${err.code}).`;
+        }
+        stateChangedInTurn = true;
+        const order = (call.rawResult as any)?.order;
+        const id = typeof order?.id === "string" ? order.id.slice(0, 8) : "";
+        return `Order${id ? ` #${id}` : ""} has been cancelled.`;
       };
 
       // Walk the provider chain on 429, 404 model_not_found, 5xx, empty completion, or TTFT timeout.
@@ -1104,6 +1192,13 @@ export async function POST(req: Request) {
           return;
         }
 
+        if (cancelIntent) {
+          const reply = await runDeterministicCancel(cancelIntent);
+          sendText(reply);
+          sendDone();
+          return;
+        }
+
         if (orderFlowIntent) {
           const reply = await runDeterministicOrderFlow(orderFlowIntent);
           if (reply) {
@@ -1124,7 +1219,9 @@ export async function POST(req: Request) {
 
         const messages: ProviderMessage[] = [
           { role: "system", content: await buildTurnSystemPrompt() },
-          ...history.map((m) => ({ role: m.role, content: m.content } as ProviderMessage)),
+          ...trimHistoryForLlm(history, { followUp: Boolean(followupPlan) }).map(
+            (m) => ({ role: m.role, content: m.content } as ProviderMessage)
+          ),
         ];
 
         let previewCalledThisTurn = false;
@@ -1151,8 +1248,8 @@ export async function POST(req: Request) {
         const verifiedDishIds = new Set<string>();
         let searchExecutedCount = 0;
         let lastSearchKey: string | null = null;
-        let searchReturnedResults = false;
         let contextDirty = false;
+        let committedPlacedOrder: Record<string, any> | null = null;
 
         for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
           // Refresh trusted cart/history context only after a state-changing tool
@@ -1402,20 +1499,18 @@ export async function POST(req: Request) {
               }
             }
 
-            // Search loop guard: never repeat search_restaurants back-to-back
-            // in the same turn once results have already been returned. A
-            // zero-result first search may retry once with broader filters.
+            // Search loop guard: never repeat the same search key back-to-back
+            // and cap total searches per turn. A different broadened search is
+            // allowed up to the cap so a truncated/over-filtered first slice is
+            // not a premature zero-result dead end.
             if (name === "search_restaurants") {
               const searchKey = searchCacheKey(rawArgs);
               const limitMessage =
                 searchExecutedCount >= MAX_SEARCH_CALLS_PER_TURN
                   ? `At most ${MAX_SEARCH_CALLS_PER_TURN} search_restaurants calls are allowed per turn. Use the results already returned.`
-                  : searchReturnedResults
-                  ? "search_restaurants already returned restaurants in this turn. Do not search again — use those results (call get_menu on the best open match) or answer with the verified results you have."
-                  : "That exact search_restaurants query already returned zero results in this turn. Do not repeat it — broaden the filters once or answer with what you have.";
+                  : "That exact search_restaurants query was already executed in this turn. Do not repeat it — broaden the filters once or use the results you already have.";
               if (
                 searchExecutedCount >= MAX_SEARCH_CALLS_PER_TURN ||
-                searchReturnedResults ||
                 (searchExecutedCount > 0 && lastSearchKey === searchKey)
               ) {
                 const rejection = guardrailRejection("SEARCH_LIMIT_REACHED", limitMessage);
@@ -1503,13 +1598,6 @@ export async function POST(req: Request) {
               if (name === "search_restaurants") {
                 searchExecutedCount++;
                 lastSearchKey = searchCacheKey(rawArgs);
-                try {
-                  const parsed = JSON.parse(resultText);
-                  const count = Array.isArray(parsed?.restaurants) ? parsed.restaurants.length : -1;
-                  searchReturnedResults = count !== 0;
-                } catch {
-                  searchReturnedResults = true;
-                }
               }
               if (name === "preview_order") {
                 const rawRes = (trace.result ?? null) as Record<string, unknown> | null;
@@ -1532,6 +1620,12 @@ export async function POST(req: Request) {
               if (name === "add_to_cart" || name === "place_order" || name === "cancel_order") {
                 stateChangedInTurn = true;
               }
+              if (name === "place_order" && rawResult && typeof rawResult === "object") {
+                const committed = (rawResult as Record<string, any>).order;
+                if (committed && typeof committed.id === "string" && committed.id) {
+                  committedPlacedOrder = committed;
+                }
+              }
             }
             send(
               menuContextForTurn
@@ -1548,7 +1642,18 @@ export async function POST(req: Request) {
                     return `${name}: ${obj.safe_dishes.length} safe dishes at ${obj.restaurant?.id ?? "menu"}`;
                   }
                   if (Array.isArray(obj?.restaurants)) {
-                    return `${name}: ${obj.restaurants.length} restaurants`;
+                    const altFacts = Array.isArray(obj?.safe_alternatives)
+                      ? obj.safe_alternatives
+                          .slice(0, 3)
+                          .map(
+                            (d: any) =>
+                              `${d?.name ?? "dish"}@${d?.restaurantId ?? "?"} ₹${d?.price ?? "?"}`
+                          )
+                          .join(", ")
+                      : "";
+                    return `${name}: ${obj.restaurants.length} restaurants${
+                      altFacts ? `; safe alternatives: ${altFacts}` : ""
+                    }`;
                   }
                   if (obj?.totalAmount != null) {
                     return `${name}: total ₹${Number(obj.totalAmount).toLocaleString("en-IN")}`;
@@ -1575,6 +1680,14 @@ export async function POST(req: Request) {
             })),
           });
           messages.push(...toolMessages);
+
+          // A successful place_order is rendered strictly from the committed DB
+          // order items/total — never from model paraphrase or preview state.
+          if (committedPlacedOrder) {
+            sendText(formatPlacedReply(committedPlacedOrder));
+            emittedVisibleText = true;
+            break;
+          }
         }
 
         // Bounded final text-only synthesis when the tool-round cap was consumed
@@ -1583,7 +1696,9 @@ export async function POST(req: Request) {
         if (!emittedVisibleText) {
           const synthesisMessages: ProviderMessage[] = [
             { role: "system", content: await buildTurnSystemPrompt() },
-            ...history.map((m) => ({ role: m.role, content: m.content } as ProviderMessage)),
+            ...trimHistoryForLlm(history, { followUp: Boolean(followupPlan) }).map(
+              (m) => ({ role: m.role, content: m.content } as ProviderMessage)
+            ),
             {
               role: "user",
               content:

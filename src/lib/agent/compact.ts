@@ -40,11 +40,39 @@ export function logToolCompaction(name: string, rawText: string, compactText: st
   );
 }
 
+function compactSafeAlternatives(raw: unknown): unknown[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 3).map((entry) => {
+    if (!entry || typeof entry !== "object") return null;
+    const item = entry as Record<string, any>;
+    return {
+      dish_id: item.dishId,
+      dish_name: wrapMerchantText(item.name),
+      id_name: `${item.dishId}=${String(item.name ?? "")}`,
+      price: item.price,
+      spice_level: item.spiceLevel,
+      restaurant_id: item.restaurantId,
+      restaurant_name: wrapMerchantText(item.restaurantName),
+      restaurant_id_name: `${item.restaurantId}=${String(item.restaurantName ?? "")}`,
+    };
+  }).filter(Boolean);
+}
+
 function compactSearchRestaurants(obj: any): unknown {
   const rows: any[] = Array.isArray(obj?.restaurants) ? obj.restaurants : [];
+  const alternatives = compactSafeAlternatives(obj?.safe_alternatives);
   const sorted = rows
     .slice()
     .sort((a, b) => Number(b.isOpen === true) - Number(a.isOpen === true) || (a.etaMinutes ?? 999) - (b.etaMinutes ?? 999) || (b.safeDishCount ?? 0) - (a.safeDishCount ?? 0));
+  if (!rows.length) {
+    return {
+      restaurants: [],
+      safe_alternatives: alternatives,
+      note: alternatives.length
+        ? "No exact restaurant matched. safe_alternatives are verified profile-safe, open-first options already filtered by the stated budget/spice/diet/allergen constraints. Offer these or suggest relaxing only budget/spice/ETA/cuisine — never diet or allergens."
+        : "No profile-safe restaurant matched the stated filters. Never suggest relaxing diet or allergens; offer to adjust budget, spice, cuisine, or ETA.",
+    };
+  }
   return {
     restaurants: sorted.slice(0, MAX_SEARCH_RESTAURANTS).map((r) => ({
       id: r.id,
@@ -253,7 +281,13 @@ export function summarizeToolResult(name: string, content: string): string {
       .slice(0, 5)
       .map((r: any) => `${r.id}=${String(r.name ?? "").replace(/<[^>]*>/g, "")}`)
       .join("; ");
-    return `${name}: ${obj.restaurants.length} restaurants [${pairs}]`;
+    const altPairs = Array.isArray(obj?.safe_alternatives)
+      ? obj.safe_alternatives
+          .slice(0, 3)
+          .map((d: any) => `${d.dishId}=${String(d.name ?? "").replace(/<[^>]*>/g, "")}@${d.restaurantId}`)
+          .join("; ")
+      : "";
+    return `${name}: ${obj.restaurants.length} restaurants [${pairs}]${altPairs ? ` alternatives [${altPairs}]` : ""}`;
   }
   if (Array.isArray(obj?.dishes) || Array.isArray(obj?.safe_dishes)) {
     const list = Array.isArray(obj?.safe_dishes) ? obj.safe_dishes : obj.dishes;

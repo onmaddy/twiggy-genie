@@ -192,6 +192,74 @@ export function hasOrderPreviewCue(prevAssistantMsg: string): boolean {
   );
 }
 
+export type CancelIntent = {
+  orderId?: string;
+  confirmationId?: string;
+  shortOrderId?: string;
+};
+
+const CANCEL_ORDER_PHRASE_RE =
+  /\b(?:cancel|abort|radd|band)\b[^.!?\n]{0,32}\b(?:orders?|order\s+#)\b|\b(?:orders?)\b[^.!?\n]{0,32}\b(?:cancel|abort|radd|band)\b/i;
+const HINGLISH_CANCEL_RE =
+  /\b(?:mera|meri|ye|is|last|latest|current|pichla|pichhla|aakhri)\s+(?:[a-z]+\s+){0,2}(?:order|orders?)\s+(?:ko\s+)?(?:cancel|radd|band)\b|\b(?:order|orders?)\s+(?:ko\s+)?(?:cancel|radd|band)\s*(?:kar\s*do|kardo|karo)?\b/i;
+const CANCEL_IT_RE =
+  /^(?:please\s+)?(?:cancel|abort|radd)\s+(?:it|that|this|the\s+order|my\s+order|ye\s+order)(?:\s+now|\s+please)?[.!?]*$/i;
+const CANCEL_BARE_RE =
+  /^(?:please\s+)?(?:cancel|abort)(?:\s+(?:it|now|please))*[.!?]*$/i;
+const CANCEL_NEGATION_RE =
+  /\b(?:don'?t|do\s+not|never|can'?t|cannot|unable\s+to|not|avoid)\b[^.!?\n]{0,28}\b(?:cancel|abort|radd|band|cancelled)\b|\b(?:cancel|abort|radd|band)\s+(?:nahi|nahin|na|mat)\b|\b(?:mat|nahi|nahin)\s+(?:cancel|abort|radd|band)\b|\bwhy\s+did\s+you\s+cancel\b/i;
+const CANCEL_SHOULD_QUESTION_RE = /^(?:should|shall)\s+i\s+(?:cancel|abort)\b/i;
+// Informational/policy questions must never trigger a destructive cancel.
+const CANCEL_INFO_QUESTION_RE =
+  /\b(?:how\s+(?:do|can|should|would)\s+i|how\s+to|can\s+i|may\s+i|what\s+happens\s+if|what\s+if|is\s+it\s+possible\s+to|where\s+(?:do|can)\s+i|did\s+(?:my|the|you)|was\s+(?:my|the)|has\s+(?:my|the)|is\s+my\s+order\s+(?:cancelled|canceled))\b/i;
+const UUID_TOKEN_RE =
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
+const SHORT_ORDER_ID_RE = /#([0-9a-f]{4,12})\b/i;
+
+/**
+ * Deterministic "cancel my order" classifier. Returns explicit ids when the
+ * user names one; otherwise the route resolves the latest order for this
+ * authenticated user. Negated text ("don't cancel my order") and informational
+ * questions ("how do I cancel my order?") never match.
+ */
+export function classifyCancelIntent(
+  latestUserText: string,
+  prevAssistantMsg = ""
+): CancelIntent | null {
+  const text = normalize(latestUserText);
+  if (!text || text.length > 200) return null;
+  if (
+    CANCEL_NEGATION_RE.test(text) ||
+    CANCEL_SHOULD_QUESTION_RE.test(text) ||
+    CANCEL_INFO_QUESTION_RE.test(text)
+  ) {
+    return null;
+  }
+  const uuid = text.match(UUID_TOKEN_RE)?.[0];
+  const hasCancelVerb = /\b(?:cancel|abort|radd|band)\b/i.test(text);
+  const phraseMatch =
+    CANCEL_ORDER_PHRASE_RE.test(text) ||
+    HINGLISH_CANCEL_RE.test(text) ||
+    (Boolean(uuid) && hasCancelVerb);
+  const prevMentionsOrder =
+    /\b(?:placed|confirmed|cancelled|canceled|order\s+#|status|#\w{4,})\b/i.test(
+      prevAssistantMsg ?? ""
+    );
+  if (
+    !phraseMatch &&
+    !((CANCEL_IT_RE.test(text) || CANCEL_BARE_RE.test(text)) && prevMentionsOrder)
+  ) {
+    return null;
+  }
+  if (uuid) {
+    if (/\bconfirmation\b/i.test(text)) return { confirmationId: uuid };
+    return { orderId: uuid };
+  }
+  const shortMatch = text.match(SHORT_ORDER_ID_RE);
+  if (shortMatch) return { shortOrderId: shortMatch[1] };
+  return {};
+}
+
 /** Classify a cart-level preview/checkout/place command, or null if not one. */
 export function classifyOrderFlowIntent(
   latestUserText: string,

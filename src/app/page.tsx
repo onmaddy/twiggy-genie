@@ -290,14 +290,13 @@ export default function Home() {
           return;
         }
 
+        // Render the placed receipt strictly from the committed order response;
+        // never fall back to preview totals/items for display.
         const trace = buildPlacedOrderTrace(data, argsSummary, durationMs);
         const receipt = trace ? receiptFromTrace(trace) : null;
-        const restaurantName =
-          receipt?.restaurantName || preview.restaurant?.name || "your restaurant";
-        const totalAmount = receipt?.totalAmount ?? preview.totalAmount;
         const assistantText = receipt
-          ? `Order placed at ${restaurantName} — ${inr(totalAmount)}. Order #${receipt.orderId.slice(0, 8)} confirmed.`
-          : `Order placed at ${restaurantName} — ${inr(totalAmount)}.`;
+          ? `Order placed at ${receipt.restaurantName || "your restaurant"} — ${inr(receipt.totalAmount)}. Order #${receipt.orderId.slice(0, 8)} confirmed.`
+          : "Order confirmed. Check Live Orders for the committed receipt.";
         const newMessages: ChatMessage[] = [];
         if (opts.userText) {
           newMessages.push({ id: crypto.randomUUID(), role: "user", content: opts.userText });
@@ -306,7 +305,7 @@ export default function Home() {
           id: crypto.randomUUID(),
           role: "assistant",
           content: assistantText,
-          ...(trace ? { traces: [trace] } : {}),
+          ...(trace && receipt ? { traces: [trace] } : {}),
           status: "done",
         });
         setMessages((prev) => [...prev, ...newMessages]);

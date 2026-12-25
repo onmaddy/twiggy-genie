@@ -272,23 +272,22 @@ const ZERO_RESULT_TEXT_RE =
 export function isZeroResultMessage(message: ChatMessage): boolean {
   if (message.role !== "assistant" || !message.content.trim()) return false;
   const traces = message.traces ?? [];
-  let sawSearchZero = false;
+  // Only the latest search/menu outcome matters: a broadened retry that found
+  // results must not leave zero-result recovery chips on a successful turn.
+  let lastOutcome: "zero" | "ok" | null = null;
   for (const trace of traces) {
     if (trace.isError) continue;
     const result = asRecord(trace.result);
     if (!result) continue;
-    if (trace.name === "search_restaurants" && Number(result.count) === 0) {
-      sawSearchZero = true;
-    }
-    if (trace.name === "get_menu" && Number(result.safeDishCount) === 0) {
-      return true;
+    if (trace.name === "search_restaurants") {
+      lastOutcome = Number(result.count) > 0 ? "ok" : "zero";
+    } else if (trace.name === "get_menu") {
+      const hasRecs = (trace.recommendations?.length ?? 0) > 0;
+      lastOutcome = Number(result.safeDishCount) === 0 && !hasRecs ? "zero" : "ok";
     }
   }
-  if (sawSearchZero) return true;
-  const hasSuccessRec = traces.some(
-    (t) => t.name === "get_menu" && !t.isError && (t.recommendations?.length ?? 0) > 0
-  );
-  if (hasSuccessRec) return false;
+  if (lastOutcome === "zero") return true;
+  if (lastOutcome === "ok") return false;
   return ZERO_RESULT_TEXT_RE.test(message.content);
 }
 

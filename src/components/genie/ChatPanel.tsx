@@ -131,7 +131,7 @@ function renderInline(text: string): React.ReactNode[] {
       return (
         <span
           key={i}
-          className="mx-0.5 inline-flex items-center rounded-full bg-[var(--color-bg-accent-tint)] px-1.5 py-0.5 align-baseline font-mono text-[0.82em] font-semibold tabular-nums text-[var(--color-brand-text)]"
+          className="font-medium tabular-nums text-[var(--color-brand-text)]"
         >
           {part}
         </span>
@@ -1164,9 +1164,9 @@ export const ChatPanel = React.forwardRef<
                         type="button"
                         size="sm"
                         variant="outline"
-                        onClick={() => send("Show Veg options")}
+                        onClick={() => send("Show all safe options")}
                       >
-                        Show Veg options
+                        All safe options
                       </Button>
                     </div>
                   )}

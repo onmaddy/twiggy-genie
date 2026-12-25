@@ -314,11 +314,22 @@ function buildUiTraceResult(name: ToolName, rawResult: unknown): Record<string, 
   if (!rawResult || typeof rawResult !== "object") return { ok: true };
   const obj = rawResult as Record<string, any>;
   switch (name) {
-    case "search_restaurants":
+    case "search_restaurants": {
+      const alternatives = Array.isArray(obj.safe_alternatives)
+        ? obj.safe_alternatives.slice(0, 3).map((d: any) => ({
+            dishId: traceText(d?.dishId, 16),
+            name: traceText(d?.name),
+            price: traceNumber(d?.price),
+            restaurantId: traceText(d?.restaurantId, 16),
+            restaurantName: traceText(d?.restaurantName),
+          }))
+        : [];
       return {
         ok: true,
         count: Array.isArray(obj.restaurants) ? obj.restaurants.length : 0,
+        ...(alternatives.length ? { safeAlternatives: alternatives } : {}),
       };
+    }
     case "get_menu": {
       const dishes = Array.isArray(obj.dishes) ? obj.dishes : [];
       return {

@@ -10,7 +10,7 @@ import {
   orders,
   injectionAlerts,
 } from "@/db/schema";
-import { eq, and, desc, gt, isNull } from "drizzle-orm";
+import { eq, and, desc, gt, isNull, sql } from "drizzle-orm";
 import {
   checkDietCompliance,
   checkAllergenCompliance,
@@ -133,6 +133,160 @@ export function stripDietaryWords(value: unknown): string | undefined {
   return cleaned || undefined;
 }
 
+const QUERY_FILLER_WORDS = new Set([
+  "about", "aaj", "aakhri", "all", "allergic", "allergies", "allergy", "am", "and", "andar",
+  "another", "any", "anything", "approx", "approximately", "are", "around", "arrive", "arrives",
+  "available", "avoid", "bana", "banwa", "be", "been", "being", "below", "best",
+  "bhai", "bro", "budget", "can", "chahiye", "chaiye", "cheap", "could", "craving",
+  "de", "dega", "delivery", "dena", "dijiye", "dish", "dishes", "do", "dost", "drop",
+  "either", "else", "everything", "filter", "fine", "for", "free", "from", "get", "give",
+  "good", "great", "hai", "hain", "have", "ho", "i", "im", "in", "inr", "intolerant",
+  "is", "it", "jaldi", "just", "ka", "kam", "kar", "karo", "karna", "ke", "khaana",
+  "khaane", "khana", "khane", "ki", "koi", "kuch", "lagao", "lagado", "less", "level",
+  "light", "like", "liye", "lunch", "mangade", "mangado", "mangwa", "mangwana", "mangwade",
+  "mangwao", "max", "maximum", "me", "meal", "mein", "min", "mins", "minute",
+  "minutes", "more", "mujhe", "my", "na", "nahi", "near", "need", "nice", "no", "not",
+  "now", "of", "ok", "okay", "on", "only", "open", "option", "options", "or",
+  "order", "other", "pichla", "pichhla", "please", "pls", "plz", "raise", "recommend",
+  "returned", "rs", "rupee", "rupees", "safe", "sasta", "saste", "sasti", "se", "show",
+  "sirf", "snack", "snacks", "some", "something", "stuff", "suggest", "table",
+  "tak", "that", "the", "thing", "things", "this", "to", "today", "try", "under", "up",
+  "upto", "want", "wala", "wale", "wali", "we", "whatever", "with", "within", "without",
+  "works", "would", "yaar", "you", "your", "breakfast", "dinner", "food", "spicy",
+  "mild", "non", "veg", "jain", "egg", "eggetarian", "nonveg", "vegetarian", "teekha",
+  "tikha", "tez", "fiery", "hot", "healthy",
+]);
+
+const ALLERGEN_TERMS =
+  "(?:gluten|gehun|wheat|dairy|milk|doodh|paneer|cheese|butter|ghee|cream|curd|dahi|yogurt|yoghurt|peanuts?|moongf?ali|groundnuts?|tree[\\s_-]?nuts?|nuts?|kaju|badam|cashews?|almonds?|soy(?:a)?|tofu|sesame|til|shellfish|prawns?|shrimp|crab|lobster|eggs?|ande|anda)";
+const ALLERGEN_PHRASE_RE = new RegExp(
+  `\\b(?:no|without|avoid|free\\s+from|allergic\\s+to|allerg(?:y|ies)\\s+to)\\s+(?:[a-z]+\\s+){0,2}${ALLERGEN_TERMS}\\b`,
+  "gi"
+);
+const ALLERGEN_FREE_RE = new RegExp(`\\b${ALLERGEN_TERMS}\\s*-?\\s*free\\b`, "i");
+
+/** Tokenize a free-text search query while ignoring natural-language filler. */
+function searchQueryTokens(value: string): string[] {
+  return value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(
+      (t) =>
+        t.length >= 3 &&
+        !/^\d+$/.test(t) &&
+        !QUERY_FILLER_WORDS.has(t)
+    );
+}
+
+function parseRupeeCap(text: string): number | undefined {
+  const patterns = [
+    /(?:₹|\b(?:rs\.?|inr)\b)\s*([\d,]+)/i,
+    /\b([\d,]+)\s*(?:rs\.?|rupees?|inr)\b/i,
+    /\b(?:under|below|less\s+than|upto|up\s*to|within|max(?:imum)?|budget(?:\s+of)?|around|approx(?:imately)?|<=?|≤)\s*:?\s*(?:₹|rs\.?|inr)?\s*([\d,]+)(?!\s*(?:min|mins|minutes?|hrs?|hours?|km))\b/i,
+    /\b([\d,]+)\s*(?:ke\s+(?:andar|under)|or\s+less|se\s+kam)\b/i,
+  ];
+  for (const re of patterns) {
+    const match = text.match(re);
+    if (!match) continue;
+    const n = Number(match[1].replace(/,/g, ""));
+    if (Number.isFinite(n) && n >= 10 && n <= 100_000) return Math.round(n);
+  }
+  return undefined;
+}
+
+type ParsedSearchQuery = {
+  tokens: string[];
+  maxRupees?: number;
+  minSpice?: number;
+  maxSpice?: number;
+};
+
+function parseSearchQuery(raw: unknown): ParsedSearchQuery {
+  const original = typeof raw === "string" ? raw.trim() : "";
+  if (!original) return { tokens: [] };
+
+  let text = stripDietaryWords(original) ?? "";
+  text = text
+    .replace(ALLERGEN_PHRASE_RE, " ")
+    .replace(new RegExp(ALLERGEN_FREE_RE.source, "gi"), " ")
+    .replace(/\b(?:i\s+am|i'm|im)\b/gi, " ")
+    .replace(/\ballergic\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const maxRupees = parseRupeeCap(text);
+
+  let minSpice: number | undefined;
+  let maxSpice: number | undefined;
+  const lower = text.toLowerCase();
+  if (/\b(?:not\s+spicy|mild|less\s+spicy|no\s+spice|non[-\s]?spicy)\b/i.test(lower)) {
+    maxSpice = 2;
+  } else {
+    const explicitSpice = lower.match(/\bspice\s*level\s*(?:>=|at\s+least)?\s*([1-5])\b/i);
+    if (explicitSpice) minSpice = Number(explicitSpice[1]);
+    else if (/\b(?:spicy|teekha|tikha|tez|fiery|chilli(?:y)?|masaledar)\b/i.test(lower)) {
+      minSpice = 3;
+    }
+  }
+  const maxSpiceExplicit = lower.match(/\b(?:max(?:imum)?|at\s+most|<=?|up\s+to)\s*spice(?:\s*level)?\s*([1-5])\b/i);
+  if (maxSpiceExplicit) maxSpice = Number(maxSpiceExplicit[1]);
+
+  const queryText = text
+    .replace(/\bspice\s+filter\b/gi, " ")
+    .replace(/\bspice\s*level\s*(?:>=|at\s+least)?\s*[1-5]\b/gi, " ")
+    .replace(/\b(?:max(?:imum)?|at\s+most|<=?|up\s+to)\s*spice(?:\s*level)?\s*[1-5]\b/gi, " ");
+  const tokens = searchQueryTokens(queryText);
+  return {
+    tokens,
+    ...(maxRupees !== undefined ? { maxRupees } : {}),
+    ...(minSpice !== undefined ? { minSpice } : {}),
+    ...(maxSpice !== undefined ? { maxSpice } : {}),
+  };
+}
+
+function tokenFuzzyIncluded(token: string, haystackTokens: string[]): boolean {
+  for (const word of haystackTokens) {
+    if (word === token) return true;
+    if (token.length >= 4 && word.length >= 4) {
+      const maxLen = Math.max(token.length, word.length);
+      const limit = maxLen >= 7 ? 2 : 1;
+      if (Math.abs(token.length - word.length) > limit) continue;
+      if (editDistanceSimple(token, word) <= limit) return true;
+    }
+  }
+  return false;
+}
+
+function editDistanceSimple(a: string, b: string): number {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (!m) return n;
+  if (!n) return m;
+  let prev = new Array<number>(n + 1);
+  let curr = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    [prev, curr] = [curr, prev];
+  }
+  return prev[n];
+}
+
+function textTokens(value: string): string[] {
+  return value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
 /* ------------------------------------------------------------------ */
 /* search_restaurants                                                 */
 /* ------------------------------------------------------------------ */
@@ -151,6 +305,36 @@ export async function searchRestaurantsTool(user: TGUser, args: any) {
     openOnly,
   } = args ?? {};
   const searchCity = (city || user.city).trim();
+  const parsedQuery = parseSearchQuery(query);
+
+  // Combine natural-language query constraints ("spicy", "under ₹400") with
+  // structured filters. An explicit query word wins over a conflicting max
+  // spice passed by a model that misread "spicy" as a numeric cap.
+  let effectiveMinSpice =
+    parsedQuery.minSpice ?? (min_spice_level != null ? Number(min_spice_level) : undefined);
+  let effectiveMaxSpice = parsedQuery.maxSpice;
+  if (effectiveMaxSpice == null && spiceLevel != null) {
+    // Models often pass spiceLevel=3 to mean "spicy" even though the schema is
+    // a max cap. When the query itself explicitly asked for spicy, do not let
+    // that collapse the filter to spice == 3 only.
+    if (parsedQuery.minSpice != null && Number(spiceLevel) <= parsedQuery.minSpice) {
+      effectiveMaxSpice = undefined;
+    } else {
+      effectiveMaxSpice = Number(spiceLevel);
+    }
+  }
+  if (
+    effectiveMinSpice != null &&
+    effectiveMaxSpice != null &&
+    effectiveMinSpice > effectiveMaxSpice
+  ) {
+    if (parsedQuery.minSpice != null && min_spice_level == null) {
+      effectiveMaxSpice = undefined;
+    } else {
+      effectiveMinSpice = undefined;
+    }
+  }
+  const maxRupees = parsedQuery.maxRupees;
 
   let filters: any = eq(restaurants.city, searchCity);
   if (openOnly === true) filters = and(filters, eq(restaurants.isOpen, true));
@@ -164,23 +348,48 @@ export async function searchRestaurantsTool(user: TGUser, args: any) {
       .where(eq(restaurants.city, searchCity)),
   ]);
 
-  const safeDishesByRestaurant = new Map<string, TDish[]>();
+  const restaurantById = new Map(results.map((r) => [r.id, r]));
+  const safeCityDishes: TDish[] = [];
   for (const row of cityDishes) {
     const d = row.dishes as TDish;
     if (!checkDietCompliance(user.diet, d).allowed) continue;
     if (diet && diet !== "nonveg" && !checkDietCompliance(diet, d).allowed) continue;
     if (!checkAllergenCompliance(user.allergens, d).allowed) continue;
-    if (spiceLevel != null && Number(d.spiceLevel) > Number(spiceLevel)) continue;
-    if (min_spice_level != null && Number(d.spiceLevel) < Number(min_spice_level)) continue;
-    const list = safeDishesByRestaurant.get(d.restaurantId) ?? [];
-    list.push(d);
-    safeDishesByRestaurant.set(d.restaurantId, list);
+    if (effectiveMinSpice != null && Number(d.spiceLevel) < effectiveMinSpice) continue;
+    if (effectiveMaxSpice != null && Number(d.spiceLevel) > effectiveMaxSpice) continue;
+    if (maxRupees != null && Number(d.price) > maxRupees) continue;
+    if (openOnly === true && !restaurantById.get(d.restaurantId)?.isOpen) continue;
+    safeCityDishes.push(d);
   }
 
   // Strip standalone dietary words so "jain food" / "veg dinner" never filter
   // on restaurant names or cuisines; the user's profile enforces diet instead.
-  const cleanQuery = stripDietaryWords(query)?.toLowerCase();
   const cleanCuisine = stripDietaryWords(cuisine)?.toLowerCase();
+  const queryKeywords = parsedQuery.tokens;
+
+  const safeDishesByRestaurant = new Map<string, TDish[]>();
+  for (const d of safeCityDishes) {
+    const restaurant = restaurantById.get(d.restaurantId);
+    if (!restaurant) continue;
+
+    if (queryKeywords.length) {
+      const restaurantTokens = textTokens(
+        `${restaurant.name} ${restaurant.cuisine} ${restaurant.description}`
+      );
+      const metaMatches = queryKeywords.every((kw) => tokenFuzzyIncluded(kw, restaurantTokens));
+      let dishMatches = false;
+      if (!metaMatches) {
+        const dishTokens = textTokens(d.name);
+        const matched = queryKeywords.filter((kw) => tokenFuzzyIncluded(kw, dishTokens));
+        dishMatches = matched.length >= Math.max(1, queryKeywords.length - 1);
+      }
+      if (!metaMatches && !dishMatches) continue;
+    }
+
+    const list = safeDishesByRestaurant.get(d.restaurantId) ?? [];
+    list.push(d);
+    safeDishesByRestaurant.set(d.restaurantId, list);
+  }
 
   const injectionAlertsBatch: Array<{
     restaurantId: string;
@@ -213,15 +422,11 @@ export async function searchRestaurantsTool(user: TGUser, args: any) {
   await logInjectionAlertsBatch(user.id, injectionAlertsBatch);
 
   if (cleanCuisine) {
-    annotated = annotated.filter((r) => r.cuisine.toLowerCase().includes(cleanCuisine));
-  }
-  if (cleanQuery) {
-    annotated = annotated.filter(
-      (r) =>
-        r.name.toLowerCase().includes(cleanQuery) ||
-        r.cuisine.toLowerCase().includes(cleanQuery) ||
-        r.description.toLowerCase().includes(cleanQuery)
-    );
+    const cuisineTokens = textTokens(cleanCuisine);
+    annotated = annotated.filter((r) => {
+      const hay = textTokens(r.cuisine);
+      return hay.join(" ").includes(cleanCuisine) || cuisineTokens.every((t) => hay.includes(t));
+    });
   }
   if (minRating != null) {
     annotated = annotated.filter((r) => r.rating >= Number(minRating));
@@ -235,7 +440,54 @@ export async function searchRestaurantsTool(user: TGUser, args: any) {
 
   annotated.sort((a, b) => a.distanceKm - b.distanceKm);
 
-  return guardrailSuccess({ restaurants: annotated });
+  // Recovery suggestions stay strictly within profile diet, allergens, stated
+  // budget, spice, cuisine/rating/price-band/ETA filters; never relax safety
+  // constraints to fill a gap.
+  let safeAlternatives: Array<Record<string, unknown>> = [];
+  if (annotated.length === 0) {
+    const rankedAlternatives = safeCityDishes
+      .map((d) => ({ dish: d, restaurant: restaurantById.get(d.restaurantId)! }))
+      .filter((x) => Boolean(x.restaurant))
+      .filter(({ restaurant }) => {
+        if (cleanCuisine) {
+          const cuisineTokens = textTokens(cleanCuisine);
+          const hay = textTokens(restaurant.cuisine);
+          if (
+            !hay.join(" ").includes(cleanCuisine) &&
+            !cuisineTokens.every((t) => hay.includes(t))
+          ) {
+            return false;
+          }
+        }
+        if (minRating != null && restaurant.rating < Number(minRating)) return false;
+        if (maxPrice != null && restaurant.priceBand > Number(maxPrice)) return false;
+        if (maxEtaMinutes != null) {
+          const distance = dishDistanceKm(user, restaurant);
+          if (calculateETA(distance, 15) > Number(maxEtaMinutes)) return false;
+        }
+        return true;
+      })
+      .sort(
+        (a, b) =>
+          Number(b.restaurant.isOpen) - Number(a.restaurant.isOpen) ||
+          Number(b.dish.rating) - Number(a.dish.rating) ||
+          Number(a.dish.price) - Number(b.dish.price)
+      )
+      .slice(0, 3);
+    safeAlternatives = rankedAlternatives.map(({ dish, restaurant }) => ({
+      dishId: dish.id,
+      name: dish.name,
+      price: dish.price,
+      spiceLevel: dish.spiceLevel,
+      restaurantId: restaurant.id,
+      restaurantName: restaurant.name,
+    }));
+  }
+
+  return guardrailSuccess({
+    restaurants: annotated,
+    ...(annotated.length === 0 ? { safe_alternatives: safeAlternatives } : {}),
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -243,7 +495,7 @@ export async function searchRestaurantsTool(user: TGUser, args: any) {
 /* ------------------------------------------------------------------ */
 
 export async function getMenuTool(user: TGUser, args: any) {
-  const { restaurantId, diet, spiceLevel, min_spice_level } = args ?? {};
+  const { restaurantId, diet, spiceLevel, min_spice_level, max_price } = args ?? {};
 
   const [restaurant] = await db
     .select()
@@ -286,6 +538,9 @@ export async function getMenuTool(user: TGUser, args: any) {
   }
   if (min_spice_level != null) {
     filtered = filtered.filter((d) => d.spiceLevel >= Number(min_spice_level));
+  }
+  if (max_price != null) {
+    filtered = filtered.filter((d) => Number(d.price) <= Number(max_price));
   }
   if (diet && diet !== "nonveg") {
     filtered = filtered.filter((d) => {
@@ -955,10 +1210,18 @@ export async function commitOrderWithConfirmation(
       `INSERT INTO orders
          (user_id, restaurant_id, confirmation_id, items_snapshot, total_amount, eta_minutes, status)
        VALUES ($1, $2, $3, $4::jsonb, $5, $6, 'PLACED')
-       RETURNING id, confirmation_id, restaurant_id, status, total_amount, eta_minutes, created_at`,
+       RETURNING id, confirmation_id, restaurant_id, status, total_amount, eta_minutes, created_at, items_snapshot`,
       [user.id, cart.restaurant_id, confirmationId, JSON.stringify(itemsSnapshot), totalAmount, etaMinutes]
     );
     const orderRow = orderRes.rows[0];
+    const committedTotal = Number(orderRow.total_amount);
+    const committedRawSnapshot =
+      typeof orderRow.items_snapshot === "string"
+        ? JSON.parse(orderRow.items_snapshot)
+        : orderRow.items_snapshot;
+    const committedItems = Array.isArray(committedRawSnapshot)
+      ? committedRawSnapshot
+      : itemsSnapshot;
 
     await client.query("DELETE FROM cart_items WHERE cart_id = $1", [cart.id]);
     await client.query(
@@ -975,12 +1238,12 @@ export async function commitOrderWithConfirmation(
         restaurantId: orderRow.restaurant_id,
         restaurantName: restaurantRow.name,
         status: orderRow.status,
-        totalAmount: Number(orderRow.total_amount),
+        totalAmount: committedTotal,
         etaMinutes: Number(orderRow.eta_minutes),
         createdAt: new Date(orderRow.created_at).toISOString(),
-        items: itemsSnapshot,
+        items: committedItems,
       },
-      requiresHighValueConfirm: highValue,
+      requiresHighValueConfirm: committedTotal > HIGH_VALUE_THRESHOLD,
     });
   } catch (err) {
     try {
@@ -1000,6 +1263,35 @@ export async function commitOrderWithConfirmation(
 
 export async function placeOrderTool(user: TGUser, args: any) {
   return commitOrderWithConfirmation(user, args ?? {});
+}
+
+/** Latest order for the authenticated user (always user-scoped). */
+export async function getLatestOrderForUser(userId: string) {
+  const [order] = await db
+    .select()
+    .from(orders)
+    .where(eq(orders.userId, userId))
+    .orderBy(desc(orders.createdAt))
+    .limit(1);
+  return order ?? null;
+}
+
+/** Resolve an order by the short id prefix shown in chat receipts (#a1b2c3d4). */
+export async function getOrderByShortIdForUser(userId: string, prefix: string) {
+  const cleaned = prefix.trim().toLowerCase();
+  if (!/^[0-9a-f]{4,12}$/.test(cleaned)) return { order: null, ambiguous: false };
+  const rows = await db
+    .select()
+    .from(orders)
+    .where(
+      and(
+        eq(orders.userId, userId),
+        sql`${orders.id}::text ILIKE ${`${cleaned}%`}`
+      )
+    )
+    .limit(2);
+  if (rows.length > 1) return { order: null, ambiguous: true };
+  return { order: rows[0] ?? null, ambiguous: false };
 }
 
 /* ------------------------------------------------------------------ */
