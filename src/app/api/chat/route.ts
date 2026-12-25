@@ -1,6 +1,7 @@
 import { getAuthUser } from "@/lib/auth";
 import { buildAgentSystemPrompt } from "@/lib/agent/systemPrompt";
-import { buildAgentContext } from "@/lib/agent/context";
+import { buildAgentContext, getPendingConfirmationForUser } from "@/lib/agent/context";
+import { classifyOrderFlowIntent, type OrderFlowIntent } from "@/lib/agent/orderFlow";
 import {
   getProviderChain,
   isFallbackError,
@@ -13,10 +14,13 @@ import {
   extractMenuContext,
   findDishInMenu,
   priorMenuPromptBlock,
+  rankMenuDishesForRequest,
   rememberMenuContext,
   resolveFollowupPlan,
+  type FollowupDishTarget,
   type FollowupPlan,
   type PriorMenuContext,
+  type PriorMenuDish,
 } from "@/lib/agent/followup";
 import { executeBoundTool, TOOL_NAMES, summarizeArgs, type ToolName } from "@/lib/agent/tools";
 import { guardrailRejection, stripDietaryWords } from "@/lib/commerce/service";
@@ -30,6 +34,7 @@ type IncomingMessage = { role: "user" | "assistant"; content: string };
 
 const EXPLICIT_CONFIRM = /\b(yes|confirm|confirmed|place it|place the order|go ahead|proceed|place order)\b/i;
 const BARE_CONFIRM = /^(yes|yep|yeah|sure|works|that works|ok|okay|fine|confirmed|confirm|go ahead|proceed|place it|place the order|sounds good)[.! ]*$/i;
+const ORDER_IT_ONLY_RE = /^(?:please\s+)?order\s+(?:it|this|that)(?:\s+please)?[.!?]*$/i;
 const HIGH_VALUE_EXPLICIT =
   /\b(second|explicit)\s+confirmation\b|\bconfirm(?:ed|ing)?\b.*\b(high[\s-]?value|₹?2,?000|above|total|order)\b|\b(high[\s-]?value|₹?2,?000)\b.*\bconfirm/i;
 
@@ -44,6 +49,8 @@ const GREETING_REPLY = "Hey! What are you craving today?";
 const GREETING_REPEAT_REPLY = "Hi again! What would you like to eat today?";
 const EMPTY_CART_FOLLOWUP_REPLY =
   "I don't have an order pending yet — tell me what you'd like to eat (cuisine, dish, or budget) and I'll find safe options.";
+const EMPTY_CART_ORDER_REPLY =
+  "Your cart is empty. Add items to your cart before previewing or placing an order.";
 const HUMAN_FALLBACK_REPLY =
   "I’m having a busy moment reaching the menu service, so I couldn’t finish that reply. Nothing changed in your cart or order — please try again in a few seconds.";
 const GREETING_TOKEN_PATTERN =
@@ -267,9 +274,23 @@ export async function POST(req: Request) {
     : emptyCartFollowupFastPath
     ? "empty_cart_followup"
     : undefined;
-  const followupPlan = fastPath
+  let orderFlowIntent = fastPath
     ? null
-    : resolveFollowupPlan(user.id, latestUserText, prevAssistantMsg, body.priorTurn);
+    : classifyOrderFlowIntent(latestUserText, prevAssistantMsg);
+  const followupPlan =
+    fastPath || orderFlowIntent
+      ? null
+      : resolveFollowupPlan(user.id, latestUserText, prevAssistantMsg, body.priorTurn);
+  // "order it" with no referenced dish acts on the current cart (falls back to
+  // empty-cart guidance when there is nothing to order).
+  if (
+    !fastPath &&
+    !orderFlowIntent &&
+    !followupPlan &&
+    ORDER_IT_ONLY_RE.test(latestUserText.trim())
+  ) {
+    orderFlowIntent = "place";
+  }
   const priorMenuContext = followupPlan?.context ?? null;
   const buildTurnSystemPrompt = async () => {
     const base = await buildAgentSystemPrompt(user);
@@ -339,9 +360,79 @@ export async function POST(req: Request) {
       };
 
       const inr = (value: number) => `₹${Math.round(value).toLocaleString("en-IN")}`;
+      const cleanOrderLabel = (value: unknown, maxChars = 120): string => {
+        if (typeof value !== "string") return "";
+        const stripped = value.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+        if (!stripped) return "";
+        return sanitizeUntrustedText(stripped).slice(0, maxChars).trim();
+      };
+      const formatPreviewReply = (raw: Record<string, any>): string => {
+        const items = Array.isArray(raw.items) ? raw.items : [];
+        const lines: string[] = [];
+        for (const entry of items.slice(0, 20)) {
+          if (!entry || typeof entry !== "object") continue;
+          const item = entry as Record<string, any>;
+          const name = cleanOrderLabel(item.name, 120);
+          if (!name) continue;
+          const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
+          const rawLineTotal = Number(item.lineTotal);
+          const lineTotal = Number.isFinite(rawLineTotal)
+            ? rawLineTotal
+            : (Number(item.unitPrice) || 0) * qty;
+          lines.push(`- ${qty} × ${name} — ${inr(lineTotal)}`);
+        }
+        const restaurantName =
+          cleanOrderLabel(raw.restaurant?.name, 120) || "your restaurant";
+        const rawTotal = Number(raw.totalAmount ?? raw.grandTotal ?? 0);
+        const total = Number.isFinite(rawTotal) ? rawTotal : 0;
+        const eta = Number(raw.etaMinutes ?? 0);
+        const address = cleanOrderLabel(raw.deliveryAddress, 180);
+        const highValue = raw.requiresHighValueConfirm === true || total > 2000;
+        const parts = [`Here's your order preview from ${restaurantName}:`];
+        if (lines.length) parts.push(lines.join("\n"));
+        const summaryBits = [`Total: ${inr(total)}`];
+        if (Number.isFinite(eta) && eta > 0) summaryBits.push(`ETA ${Math.round(eta)} min`);
+        if (address) summaryBits.push(`Deliver to: ${address}`);
+        parts.push(summaryBits.join(" · "));
+        if (highValue) {
+          parts.push(
+            `Orders above ₹2,000 require a second explicit confirmation. Reply "yes, confirm this order above ₹2,000" (or tap Confirm & Place Order twice in Live Cart) to place it.`
+          );
+        } else {
+          parts.push(
+            `Reply "yes" or "confirm" to place it — the single-use confirmation is held for 5:00.`
+          );
+        }
+        return parts.join("\n\n");
+      };
+      const formatHighValuePendingReply = (total: number): string => {
+        const totalText =
+          Number.isFinite(total) && total > 0 ? ` (total ${inr(total)})` : "";
+        return `Orders above ₹2,000 require a second explicit confirmation${totalText}. Reply "yes, confirm this order above ₹2,000" or tap Confirm & Place Order twice in Live Cart to place it. Your order has not been placed yet.`;
+      };
+      const formatPlacedReply = (
+        order: Record<string, any> | null | undefined,
+        previewFallback: Record<string, any> | null
+      ): string => {
+        const restaurantName =
+          cleanOrderLabel(order?.restaurantName, 120) ||
+          cleanOrderLabel(previewFallback?.restaurant?.name, 120) ||
+          "your restaurant";
+        const rawTotal = Number(
+          order?.totalAmount ?? previewFallback?.totalAmount ?? 0
+        );
+        const total = Number.isFinite(rawTotal) ? rawTotal : 0;
+        const orderId = typeof order?.id === "string" ? order.id : "";
+        const eta = Number(order?.etaMinutes ?? 0);
+        const shortId = orderId ? ` Order #${orderId.slice(0, 8)} confirmed.` : " Order confirmed.";
+        const etaPart =
+          Number.isFinite(eta) && eta > 0 ? ` ETA ${Math.round(eta)} min.` : "";
+        return `Order placed at ${restaurantName} — ${inr(total)}.${shortId}${etaPart}`;
+      };
       const recommendationsFor = (
         ctx: PriorMenuContext,
-        rawResult: unknown
+        rawResult: unknown,
+        orderedDishes?: PriorMenuDish[]
       ): DishRecommendation[] => {
         const rawDishes =
           rawResult && typeof rawResult === "object" && Array.isArray((rawResult as any).dishes)
@@ -353,50 +444,74 @@ export async function POST(req: Request) {
           const obj = item as Record<string, any>;
           if (typeof obj.id === "string") rawById.set(obj.id, obj);
         }
-        return ctx.dishes
-          .filter((d) => d.isSafeForUser)
-          .slice(0, 4)
-          .map((d) => {
-            const raw = rawById.get(d.id) ?? {};
-            const allergens = Array.isArray(raw.allergens)
-              ? raw.allergens
-                  .filter((a: unknown): a is string => typeof a === "string" && a.trim().length > 0)
-                  .map((a: string) => sanitizeUntrustedText(a).trim().slice(0, 24))
-                  .filter(Boolean)
-                  .slice(0, 4)
-              : [];
-            const eta = Number(raw.etaMinutes);
-            const rawVeg = typeof raw.vegType === "string" ? raw.vegType : d.vegType;
-            const rawJain =
-              typeof raw.jainFriendly === "boolean" ? raw.jainFriendly : d.jainFriendly;
-            const rawSpice = Number(raw.spiceLevel ?? d.spiceLevel);
-            return {
-              id: d.id,
-              name: d.name,
-              price: d.price,
-              ...(rawVeg ? { vegType: rawVeg } : {}),
-              ...(typeof rawJain === "boolean" ? { jainFriendly: rawJain } : {}),
-              ...(Number.isFinite(rawSpice) && rawSpice > 0
-                ? { spiceLevel: Math.min(5, Math.round(rawSpice)) }
-                : {}),
-              ...(allergens.length ? { allergens } : {}),
-              ...(Number.isFinite(eta) && eta > 0 ? { etaMinutes: Math.round(eta) } : {}),
-              restaurantId: ctx.restaurantId,
-              ...(ctx.restaurantName ? { restaurantName: ctx.restaurantName } : {}),
-            } satisfies DishRecommendation;
-          });
+        const source: PriorMenuDish[] = [];
+        const seenIds = new Set<string>();
+        const push = (dish: PriorMenuDish | undefined) => {
+          if (!dish || !dish.isSafeForUser || seenIds.has(dish.id)) return;
+          seenIds.add(dish.id);
+          source.push(dish);
+        };
+        if (orderedDishes?.length) orderedDishes.forEach(push);
+        ctx.dishes.forEach(push);
+        return source.slice(0, 6).map((d) => {
+          const raw = rawById.get(d.id) ?? {};
+          const allergens = Array.isArray(raw.allergens)
+            ? raw.allergens
+                .filter((a: unknown): a is string => typeof a === "string" && a.trim().length > 0)
+                .map((a: string) => sanitizeUntrustedText(a).trim().slice(0, 24))
+                .filter(Boolean)
+                .slice(0, 4)
+            : [];
+          const eta = Number(raw.etaMinutes);
+          const rawVeg = typeof raw.vegType === "string" ? raw.vegType : d.vegType;
+          const rawJain =
+            typeof raw.jainFriendly === "boolean" ? raw.jainFriendly : d.jainFriendly;
+          const rawSpice = Number(raw.spiceLevel ?? d.spiceLevel);
+          return {
+            id: d.id,
+            name: d.name,
+            price: d.price,
+            ...(rawVeg ? { vegType: rawVeg } : {}),
+            ...(typeof rawJain === "boolean" ? { jainFriendly: rawJain } : {}),
+            ...(Number.isFinite(rawSpice) && rawSpice > 0
+              ? { spiceLevel: Math.min(5, Math.round(rawSpice)) }
+              : {}),
+            ...(allergens.length ? { allergens } : {}),
+            ...(Number.isFinite(eta) && eta > 0 ? { etaMinutes: Math.round(eta) } : {}),
+            restaurantId: ctx.restaurantId,
+            ...(ctx.restaurantName ? { restaurantName: ctx.restaurantName } : {}),
+          } satisfies DishRecommendation;
+        });
       };
       const traceContextFor = (ctx: PriorMenuContext) => ({
         restaurantId: ctx.restaurantId,
         ...(ctx.restaurantName ? { restaurantName: ctx.restaurantName } : {}),
         dishNames: ctx.dishNames.slice(0, 30),
       });
-      const traceExtrasFor = (ctx: PriorMenuContext, rawResult?: unknown) => {
-        const recommendations = recommendationsFor(ctx, rawResult);
+      const traceExtrasFor = (
+        ctx: PriorMenuContext,
+        rawResult?: unknown,
+        orderedDishes?: PriorMenuDish[]
+      ) => {
+        const recommendations = recommendationsFor(ctx, rawResult, orderedDishes);
         return {
           context: traceContextFor(ctx),
           ...(recommendations.length ? { recommendations } : {}),
         };
+      };
+      const formatDishBullet = (dish: PriorMenuDish): string => {
+        const meta: string[] = [];
+        if (dish.price != null) meta.push(inr(dish.price));
+        if (dish.vegType === "veg") meta.push(dish.jainFriendly ? "veg · Jain" : "veg");
+        else if (dish.vegType === "egg") meta.push("contains egg");
+        else if (dish.vegType === "nonveg") meta.push("non-veg");
+        if (dish.rating != null && dish.rating > 0) {
+          meta.push(`rating ${Number(dish.rating).toFixed(1)}`);
+        }
+        if (dish.spiceLevel != null && dish.spiceLevel > 0) {
+          meta.push(`spice ${dish.spiceLevel}/5`);
+        }
+        return `- ${dish.name}${meta.length ? ` — ${meta.join(" · ")}` : ""}`;
       };
       const parseToolError = (resultText: string, fallbackCode = "GUARDRAIL_REJECTED") => {
         try {
@@ -413,8 +528,8 @@ export async function POST(req: Request) {
         }
       };
       const formatAlternatives = (ctx: PriorMenuContext, excludeId?: string) => {
-        const alts = ctx.dishes
-          .filter((d) => d.isSafeForUser && d.id !== excludeId)
+        const alts = rankMenuDishesForRequest(ctx.dishes, "")
+          .filter((d) => d.id !== excludeId)
           .slice(0, 3);
         return alts
           .map((d) => `${d.name}${d.price != null ? ` (${inr(d.price)})` : ""}`)
@@ -423,154 +538,503 @@ export async function POST(req: Request) {
 
       /**
        * Deterministic follow-up handler: fresh get_menu on the active
-       * restaurant, exact dish match, guarded add_to_cart / refusal reply.
-       * Keeps dish follow-ups locked to the active menu with zero drift.
+       * restaurant, multi-dish/typo-tolerant matching, guarded add_to_cart /
+       * refusal replies, and category-aware discovery ("suggest some crazy
+       * non-veg dishes"). Keeps dish follow-ups locked to the active menu.
        */
       const runDeterministicFollowup = async (plan: FollowupPlan): Promise<string | null> => {
         const restaurantId = plan.context.restaurantId;
-        const targetName = plan.matchedDishName;
-        if (!targetName || (!plan.wantsAdd && !plan.isInquiry)) return null;
+
+        // Discovery/recommendation request against the active prior menu.
+        if (plan.discovery) {
+          const menuCall = await executeBoundTool(
+            user,
+            "get_menu",
+            { restaurantId },
+            { latestUserText }
+          );
+          if (menuCall.trace.isError) {
+            send(menuCall.trace);
+            const err = parseToolError(menuCall.resultText);
+            return `I couldn't open that menu right now: ${err.message} (${err.code}). Nothing was changed in your cart.`;
+          }
+          const freshCtx = extractMenuContext(
+            restaurantId,
+            menuCall.rawResult ?? menuCall.resultText
+          );
+          if (freshCtx) rememberMenuContext(user.id, freshCtx);
+          const ctxForDiscovery = freshCtx ?? plan.context;
+          const rawResult = menuCall.rawResult ?? menuCall.resultText;
+          const safeRanked = rankMenuDishesForRequest(
+            ctxForDiscovery.dishes,
+            latestUserText
+          );
+          // If the user asked for a category and no fresh dish data supports a
+          // specific veg type, fall back to the cached context's category tag.
+          const category = plan.requestedCategory;
+          const restaurantName = ctxForDiscovery.restaurantName ?? "this restaurant";
+          const categoryMatches = category
+            ? safeRanked.filter((d) => d.vegType === category)
+            : [];
+          const primary = category ? categoryMatches.slice(0, 3) : safeRanked.slice(0, 4);
+          const primaryIds = new Set(primary.map((d) => d.id));
+          const sides = category
+            ? safeRanked
+                .filter((d) => !primaryIds.has(d.id) && d.vegType !== category)
+                .slice(0, 2)
+            : [];
+          const sideIds = new Set(sides.map((d) => d.id));
+          const orderedDishes = [
+            ...primary,
+            ...sides,
+            ...safeRanked.filter((d) => !primaryIds.has(d.id) && !sideIds.has(d.id)),
+          ];
+          send({
+            ...menuCall.trace,
+            ...traceExtrasFor(ctxForDiscovery, rawResult, orderedDishes),
+          });
+          const categoryLabel =
+            category === "nonveg"
+              ? "non-veg"
+              : category === "egg"
+              ? "egg"
+              : category === "veg"
+              ? "veg"
+              : null;
+          if (category && !primary.length) {
+            const alt = safeRanked.slice(0, 3);
+            if (!alt.length) {
+              return `I couldn't find any ${categoryLabel} dishes safe for your profile at ${restaurantName}. Your cart was not changed.`;
+            }
+            return `I couldn't find any ${categoryLabel} dishes at ${restaurantName} that are safe for your diet and allergens. Safe options from this menu:\n${alt
+              .map(formatDishBullet)
+              .join("\n")}\n\nYour cart was not changed.`;
+          }
+          if (!primary.length) {
+            return `I couldn't find any safe dishes at ${restaurantName} for your profile. Your cart was not changed.`;
+          }
+          const lines: string[] = [];
+          lines.push(
+            categoryLabel
+              ? `Here are ${categoryLabel} picks from ${restaurantName} that are safe for your profile:`
+              : `Here are safe picks from ${restaurantName}:`
+          );
+          lines.push(...primary.map(formatDishBullet));
+          if (sides.length) {
+            lines.push("");
+            lines.push("Optional safe sides:");
+            lines.push(...sides.map(formatDishBullet));
+          }
+          lines.push("");
+          lines.push(
+            'Want me to add any of these? Just say "add <dish name>" or "order it".'
+          );
+          return lines.join("\n");
+        }
+
+        const targets: FollowupDishTarget[] = plan.matchedDishes.length
+          ? plan.matchedDishes
+          : plan.matchedDishName
+          ? [
+              {
+                name: plan.matchedDishName,
+                id: plan.matchedDishId,
+                safe: plan.matchedDishSafe,
+              },
+            ]
+          : [];
+        if (!targets.length || (!plan.wantsAdd && !plan.isInquiry)) return null;
+
         const menuCall = await executeBoundTool(
           user,
           "get_menu",
           { restaurantId },
-          { latestUserText, explicitNames: [targetName] }
+          { latestUserText, explicitNames: targets.map((t) => t.name) }
         );
         if (menuCall.trace.isError) {
           send(menuCall.trace);
           const err = parseToolError(menuCall.resultText);
           return `I couldn't open that menu right now: ${err.message} (${err.code}). Nothing was changed in your cart.`;
         }
-        const freshCtx = extractMenuContext(restaurantId, menuCall.rawResult ?? menuCall.resultText);
+        const freshCtx = extractMenuContext(
+          restaurantId,
+          menuCall.rawResult ?? menuCall.resultText
+        );
         if (freshCtx) rememberMenuContext(user.id, freshCtx);
-        send(freshCtx ? { ...menuCall.trace, ...traceExtrasFor(freshCtx, menuCall.rawResult ?? menuCall.resultText) } : menuCall.trace);
         const ctxForCheck = freshCtx ?? plan.context;
-        const freshDish =
-          (plan.matchedDishId
-            ? freshCtx?.dishes.find((d) => d.id === plan.matchedDishId)
-            : undefined) ??
-          (freshCtx ? findDishInMenu(freshCtx, targetName) : null);
-        if (!freshDish) {
-          if (contextHasDishName(ctxForCheck, targetName)) {
-            return `I still have ${targetName} from the last menu, but I couldn't verify it on the live menu just now. Nothing was added to your cart — please try again in a moment.`;
+        send(
+          freshCtx
+            ? {
+                ...menuCall.trace,
+                ...traceExtrasFor(freshCtx, menuCall.rawResult ?? menuCall.resultText),
+              }
+            : menuCall.trace
+        );
+
+        const resolveFreshDish = (target: FollowupDishTarget): PriorMenuDish | null => {
+          if (!freshCtx) return null;
+          if (target.id) {
+            const byId = freshCtx.dishes.find((d) => d.id === target.id);
+            if (byId) return byId;
           }
-          return `I couldn't find ${targetName} on the live menu, so nothing was added to your cart.`;
-        }
+          return findDishInMenu(freshCtx, target.name);
+        };
+
         if (!plan.wantsAdd && plan.isInquiry) {
-          if (!freshDish.isSafeForUser) {
-            const reason =
-              freshDish.violations.join("; ") || "Not safe for your diet or allergen profile";
-            const codes = new Set<string>();
-            for (const violation of freshDish.violations.length
-              ? freshDish.violations
-              : [reason]) {
-              const isAllergen = /contains?\b|allerg|peanut|tree.?nut|dairy|gluten|soy|shellfish|egg|sesame/i.test(
-                violation
-              );
-              const isDiet = /vegetarian|jain|meat|diet/i.test(violation);
-              if (isAllergen) codes.add("ALLERGEN_VIOLATION");
-              if (isDiet) codes.add("DIET_VIOLATION");
+          const lines: string[] = [];
+          for (const target of targets) {
+            const freshDish = resolveFreshDish(target);
+            if (!freshDish) {
+              if (contextHasDishName(ctxForCheck, target.name)) {
+                lines.push(
+                  `- ${target.name}: I still have it from the last menu, but I couldn't verify it on the live menu just now. Nothing was added to your cart.`
+                );
+              } else {
+                lines.push(
+                  `- ${target.name}: I couldn't find it on the live menu, so nothing was added to your cart.`
+                );
+              }
+              continue;
             }
-            const codePart = codes.size ? ` (${[...codes].join(", ")})` : "";
-            const alts = freshCtx ? formatAlternatives(freshCtx, freshDish.id) : "";
-            return `${freshDish.name} is not safe for your profile: ${reason}${codePart}. I haven't changed your cart.${
-              alts ? `\n\nSafe options from ${freshCtx?.restaurantName ?? "this menu"}: ${alts}.` : ""
-            }`;
+            if (!freshDish.isSafeForUser) {
+              const reason =
+                freshDish.violations.join("; ") || "Not safe for your diet or allergen profile";
+              const codes = new Set<string>();
+              for (const violation of freshDish.violations.length
+                ? freshDish.violations
+                : [reason]) {
+                const isAllergen =
+                  /contains?\b|allerg|peanut|tree.?nut|dairy|gluten|soy|shellfish|egg|sesame/i.test(
+                    violation
+                  );
+                const isDiet = /vegetarian|jain|meat|diet/i.test(violation);
+                if (isAllergen) codes.add("ALLERGEN_VIOLATION");
+                if (isDiet) codes.add("DIET_VIOLATION");
+              }
+              const codePart = codes.size ? ` (${[...codes].join(", ")})` : "";
+              lines.push(
+                `- ${freshDish.name} is not safe for your profile: ${reason}${codePart}.`
+              );
+              continue;
+            }
+            const facts = [
+              freshDish.vegType === "veg"
+                ? "vegetarian"
+                : freshDish.vegType === "egg"
+                ? "contains egg"
+                : freshDish.vegType === "nonveg"
+                ? "non-vegetarian"
+                : null,
+              freshDish.price != null ? `priced at ${inr(freshDish.price)}` : null,
+              freshDish.spiceLevel ? `spice level ${freshDish.spiceLevel}/5` : null,
+              "safe for your diet and allergen profile",
+            ]
+              .filter(Boolean)
+              .join(", ");
+            lines.push(
+              `- ${freshDish.name} (${freshCtx?.restaurantName ?? "active menu"}): ${facts}.`
+            );
           }
-          const facts = [
-            freshDish.vegType === "veg"
-              ? "vegetarian"
-              : freshDish.vegType === "egg"
-              ? "contains egg"
-              : freshDish.vegType === "nonveg"
-              ? "non-vegetarian"
-              : null,
-            freshDish.price != null ? `priced at ${inr(freshDish.price)}` : null,
-            freshDish.spiceLevel ? `spice level ${freshDish.spiceLevel}/5` : null,
-            "safe for your diet and allergen profile",
-          ]
-            .filter(Boolean)
-            .join(", ");
-          return `${freshDish.name} (${freshCtx?.restaurantName ?? "active menu"}): ${facts}.`;
+          if (lines.length === 1) {
+            const single = lines[0].replace(/^- /, "");
+            if (single.includes(" is not safe for your profile")) {
+              const alts = freshCtx ? formatAlternatives(freshCtx) : "";
+              return `${single} I haven't changed your cart.${
+                alts
+                  ? `\n\nSafe options from ${freshCtx?.restaurantName ?? "this menu"}: ${alts}.`
+                  : ""
+              }`;
+            }
+            return single;
+          }
+          return `Here is what I found on the live menu:\n${lines.join("\n")}`;
         }
-        const quantity = plan.quantity ?? 1;
-        if (!freshDish.isSafeForUser) {
-          // Call the real add_to_cart guardrail so the exact refusal code/message
-          // is returned before any cart mutation occurs.
-          const rejected = await executeBoundTool(user, "add_to_cart", {
+
+        type AddOutcome = {
+          ok: boolean;
+          name: string;
+          qty?: number;
+          reason?: string;
+          code?: string;
+          missing?: "unverified" | "not_found";
+          unsafe?: boolean;
+          dishId?: string;
+        };
+        const outcomes: AddOutcome[] = [];
+        let lastCartTotal: number | null = null;
+        let lastCartEta = 0;
+        const restaurantName =
+          freshCtx?.restaurantName ?? plan.context.restaurantName ?? "this restaurant";
+        const isSingle = targets.length === 1;
+
+        for (const target of targets) {
+          const freshDish = resolveFreshDish(target);
+          if (!freshDish) {
+            outcomes.push({
+              ok: false,
+              name: target.name,
+              missing: contextHasDishName(ctxForCheck, target.name)
+                ? "unverified"
+                : "not_found",
+            });
+            continue;
+          }
+          let quantity = isSingle
+            ? plan.quantity ?? target.quantity ?? 1
+            : target.quantity ?? 1;
+          if (!Number.isFinite(quantity) || quantity < 1) quantity = 1;
+          quantity = Math.min(50, Math.trunc(quantity));
+
+          if (!freshDish.isSafeForUser) {
+            // Call the real add_to_cart guardrail so the exact refusal code /
+            // message is returned before any cart mutation occurs.
+            const rejected = await executeBoundTool(user, "add_to_cart", {
+              dishId: freshDish.id,
+              quantity,
+            });
+            send(rejected.trace);
+            const err = parseToolError(rejected.resultText);
+            outcomes.push({
+              ok: false,
+              name: freshDish.name,
+              reason: err.message,
+              code: err.code,
+              unsafe: true,
+              dishId: freshDish.id,
+            });
+            continue;
+          }
+
+          let addQty = quantity;
+          if (isSingle && plan.quantityMode === "set" && plan.quantity != null) {
+            const cartCall = await executeBoundTool(user, "view_cart", {});
+            send(cartCall.trace);
+            let existingQty = 0;
+            let cartTotal: number | null = null;
+            try {
+              const parsedCart = JSON.parse(cartCall.resultText);
+              if (Array.isArray(parsedCart?.items)) {
+                for (const item of parsedCart.items) {
+                  if (String(item?.dishId) === freshDish.id) {
+                    existingQty = Number(item?.quantity) || 0;
+                  }
+                }
+              }
+              if (parsedCart?.totalAmount != null) {
+                cartTotal = Number(parsedCart.totalAmount);
+              }
+            } catch {
+              // Ignore malformed cart result.
+            }
+            if (existingQty >= plan.quantity) {
+              const totalPart =
+                cartTotal != null && Number.isFinite(cartTotal)
+                  ? ` Your cart total is ${inr(cartTotal)}.`
+                  : "";
+              return `${freshDish.name} is already in your cart ×${existingQty} — nothing was changed.${totalPart}`;
+            }
+            addQty = plan.quantity - existingQty;
+          }
+
+          const added = await executeBoundTool(user, "add_to_cart", {
             dishId: freshDish.id,
-            quantity,
+            quantity: addQty,
           });
-          send(rejected.trace);
-          const err = parseToolError(rejected.resultText);
-          const alts = formatAlternatives(freshCtx ?? plan.context, freshDish.id);
-          let text = `I can't add ${freshDish.name} to your cart: ${err.message} (${err.code}). Your cart is unchanged.`;
+          send(added.trace);
+          if (added.trace.isError) {
+            const err = parseToolError(added.resultText);
+            outcomes.push({
+              ok: false,
+              name: freshDish.name,
+              reason: err.message,
+              code: err.code,
+              dishId: freshDish.id,
+            });
+            continue;
+          }
+          try {
+            const parsedCart = JSON.parse(added.resultText);
+            const total = Number(parsedCart?.totalAmount ?? parsedCart?.grand_total);
+            const eta = Number(parsedCart?.etaMinutes);
+            if (Number.isFinite(total) && total > 0) lastCartTotal = total;
+            if (Number.isFinite(eta) && eta > 0) lastCartEta = eta;
+          } catch {
+            // Ignore malformed cart result.
+          }
+          outcomes.push({ ok: true, name: freshDish.name, qty: addQty });
+        }
+
+        const successes = outcomes.filter((o) => o.ok);
+        const failures = outcomes.filter((o) => !o.ok);
+        const totalPart =
+          lastCartTotal != null && Number.isFinite(lastCartTotal) && lastCartTotal > 0
+            ? ` Cart total ${inr(lastCartTotal)}${
+                lastCartEta > 0 ? `, ETA ${Math.round(lastCartEta)} min` : ""
+              }.`
+            : "";
+        const formatFailureLine = (f: AddOutcome): string => {
+          if (f.missing === "unverified") {
+            return `${f.name}: couldn't verify it on the live menu just now`;
+          }
+          if (f.missing === "not_found") {
+            return `couldn't find ${f.name} on the live menu`;
+          }
+          return `${f.name}: ${f.reason ?? "couldn't be added"}${f.code ? ` (${f.code})` : ""}`;
+        };
+        const singleFailureReply = (f: AddOutcome): string => {
+          if (f.missing === "unverified") {
+            return `I still have ${f.name} from the last menu, but I couldn't verify it on the live menu just now. Nothing was added to your cart — please try again in a moment.`;
+          }
+          if (f.missing === "not_found") {
+            return `I couldn't find ${f.name} on the live menu, so nothing was added to your cart.`;
+          }
+          let text = `I can't add ${f.name} to your cart: ${f.reason ?? "blocked by a guardrail"}${
+            f.code ? ` (${f.code})` : ""
+          }. Your cart is unchanged.`;
+          const alts = formatAlternatives(ctxForCheck, f.dishId);
           if (alts) {
             text += `\n\nSafe options from ${freshCtx?.restaurantName ?? "this menu"}: ${alts}.`;
-          } else {
+          } else if (f.unsafe) {
             text += `\n\nNo safe dishes at ${freshCtx?.restaurantName ?? "this restaurant"} match your profile.`;
+          }
+          return text;
+        };
+
+        if (!successes.length) {
+          if (isSingle && failures.length === 1) return singleFailureReply(failures[0]);
+          const lines = failures.map((f) => `- ${formatFailureLine(f)}`);
+          let text = `I couldn't add these items to your cart:\n${lines.join("\n")}\n\nYour cart is unchanged.`;
+          const unsafeFailure = failures.find((f) => f.unsafe);
+          const alts = unsafeFailure
+            ? formatAlternatives(ctxForCheck, unsafeFailure.dishId)
+            : formatAlternatives(ctxForCheck);
+          if (alts) {
+            text += `\n\nSafe options from ${freshCtx?.restaurantName ?? "this menu"}: ${alts}.`;
           }
           return text;
         }
 
-        let addQty = quantity;
-        if (plan.quantityMode === "set" && plan.quantity != null) {
-          const cartCall = await executeBoundTool(user, "view_cart", {});
-          send(cartCall.trace);
-          let existingQty = 0;
-          let cartTotal: number | null = null;
-          try {
-            const parsedCart = JSON.parse(cartCall.resultText);
-            if (Array.isArray(parsedCart?.items)) {
-              for (const item of parsedCart.items) {
-                if (String(item?.dishId) === freshDish.id) {
-                  existingQty = Number(item?.quantity) || 0;
-                }
-              }
-            }
-            if (parsedCart?.totalAmount != null) cartTotal = Number(parsedCart.totalAmount);
-          } catch {
-            // Ignore malformed cart result.
+        if (isSingle && !failures.length) {
+          const only = successes[0];
+          if (plan.quantityMode === "set" && plan.quantity != null) {
+            return `Done — ${only.name} is now ×${plan.quantity} in your cart.${totalPart}`;
           }
-          if (existingQty >= plan.quantity) {
-            const totalPart =
-              cartTotal != null && Number.isFinite(cartTotal)
-                ? ` Your cart total is ${inr(cartTotal)}.`
-                : "";
-            return `${freshDish.name} is already in your cart ×${existingQty} — nothing was changed.${totalPart}`;
-          }
-          addQty = plan.quantity - existingQty;
+          return `Added ${only.qty && only.qty > 1 ? `${only.qty} × ` : ""}${only.name} from ${restaurantName}.${totalPart}`;
         }
 
-        const added = await executeBoundTool(user, "add_to_cart", {
-          dishId: freshDish.id,
-          quantity: addQty,
-        });
-        send(added.trace);
-        if (added.trace.isError) {
-          const err = parseToolError(added.resultText);
-          return `I couldn't add ${freshDish.name} to your cart: ${err.message} (${err.code}). Your cart is unchanged.`;
+        const addedLines = successes.map(
+          (o) => `- ${o.qty && o.qty > 1 ? `${o.qty} × ` : ""}${o.name}`
+        );
+        let text = `Added to your cart from ${restaurantName}:\n${addedLines.join("\n")}${
+          totalPart ? `\n\n${totalPart.trim()}` : ""
+        }`;
+        if (failures.length) {
+          text += `\n\nNot added:\n${failures
+            .map((f) => `- ${formatFailureLine(f)}`)
+            .join("\n")}\n\nNo other items were changed.`;
         }
-        let total = 0;
-        let eta = 0;
-        try {
-          const parsedCart = JSON.parse(added.resultText);
-          total = Number(parsedCart?.totalAmount ?? parsedCart?.grand_total ?? 0);
-          eta = Number(parsedCart?.etaMinutes ?? 0);
-        } catch {
-          // Ignore malformed cart result.
+        return text;
+      };
+
+      /**
+       * Deterministic cart-level checkout flow: preview_order / place_order only.
+       * NEVER calls add_to_cart and never re-adds dishes mentioned in history.
+       * - preview/checkout: fresh preview_order + confirmation prompt.
+       * - place my order: preview_order -> place_order directly when <= ₹2,000.
+       * - > ₹2,000 always stops after preview and requires the explicit second
+       *   confirmation (never auto-placed).
+       * - yes/confirm after a preview reuses the pending cart-hashed
+       *   confirmation_id; if none is valid (expired/changed/empty cart), it
+       *   falls back to a fresh preview_order (empty cart -> EMPTY_CART).
+       */
+      const runDeterministicOrderFlow = async (
+        intent: OrderFlowIntent
+      ): Promise<string | null> => {
+        const previewRaw = (call: { rawResult: unknown }): Record<string, any> =>
+          call.rawResult && typeof call.rawResult === "object"
+            ? (call.rawResult as Record<string, any>)
+            : {};
+
+        if (intent === "preview") {
+          const previewCall = await executeBoundTool(user, "preview_order", {});
+          send(previewCall.trace);
+          if (previewCall.trace.isError) {
+            const err = parseToolError(previewCall.resultText);
+            if (err.code === "EMPTY_CART") return EMPTY_CART_ORDER_REPLY;
+            return `I couldn't preview your order: ${err.message} (${err.code}). Your cart is unchanged.`;
+          }
+          return formatPreviewReply(previewRaw(previewCall));
         }
-        const restaurantName = freshCtx?.restaurantName ?? "this restaurant";
-        const totalPart =
-          Number.isFinite(total) && total > 0
-            ? ` Cart total ${inr(total)}${
-                Number.isFinite(eta) && eta > 0 ? `, ETA ${Math.round(eta)} min` : ""
-              }.`
-            : "";
-        if (plan.quantityMode === "set" && plan.quantity != null) {
-          return `Done — ${freshDish.name} is now ×${plan.quantity} in your cart.${totalPart}`;
+
+        if (intent === "place") {
+          const previewCall = await executeBoundTool(user, "preview_order", {});
+          send(previewCall.trace);
+          if (previewCall.trace.isError) {
+            const err = parseToolError(previewCall.resultText);
+            if (err.code === "EMPTY_CART") return EMPTY_CART_ORDER_REPLY;
+            return `I couldn't place your order: ${err.message} (${err.code}). Your cart is unchanged.`;
+          }
+          const rawPreview = previewRaw(previewCall);
+          const total = Number(rawPreview.totalAmount ?? 0);
+          const highValue =
+            rawPreview.requiresHighValueConfirm === true ||
+            (Number.isFinite(total) && total > 2000);
+          if (highValue) {
+            return formatPreviewReply(rawPreview);
+          }
+          const confirmationId =
+            typeof rawPreview.confirmation_id === "string"
+              ? rawPreview.confirmation_id.trim()
+              : typeof rawPreview.confirmationId === "string"
+              ? rawPreview.confirmationId.trim()
+              : "";
+          if (!confirmationId) return formatPreviewReply(rawPreview);
+          const placeCall = await executeBoundTool(user, "place_order", {
+            confirmation_id: confirmationId,
+          });
+          send(placeCall.trace);
+          if (placeCall.trace.isError) {
+            const err = parseToolError(placeCall.resultText);
+            return `I couldn't place your order: ${err.message} (${err.code}). Your cart is unchanged.`;
+          }
+          stateChangedInTurn = true;
+          return formatPlacedReply((placeCall.rawResult as any)?.order, rawPreview);
         }
-        return `Added ${addQty > 1 ? `${addQty} × ` : ""}${freshDish.name} from ${restaurantName}.${totalPart}`;
+
+        // "confirm" / "confirm_high_value": reuse the pending single-use
+        // confirmation bound to the exact current cart hash.
+        const pending = await getPendingConfirmationForUser(user);
+        if (!pending) {
+          const previewCall = await executeBoundTool(user, "preview_order", {});
+          send(previewCall.trace);
+          if (previewCall.trace.isError) {
+            const err = parseToolError(previewCall.resultText);
+            if (err.code === "EMPTY_CART") return EMPTY_CART_ORDER_REPLY;
+            return `I couldn't preview your order: ${err.message} (${err.code}). Nothing was placed.`;
+          }
+          return formatPreviewReply(previewRaw(previewCall));
+        }
+
+        const pendingHighValue =
+          pending.requiresHighValueConfirm || pending.totalAmount > 2000;
+        if (pendingHighValue && intent !== "confirm_high_value") {
+          return formatHighValuePendingReply(pending.totalAmount);
+        }
+
+        const placeArgs: Record<string, unknown> = {
+          confirmation_id: pending.confirmationId,
+        };
+        if (pendingHighValue && intent === "confirm_high_value") {
+          placeArgs.confirm_high_value = true;
+        }
+        const placeCall = await executeBoundTool(user, "place_order", placeArgs);
+        send(placeCall.trace);
+        if (placeCall.trace.isError) {
+          const err = parseToolError(placeCall.resultText);
+          return `I couldn't place your order: ${err.message} (${err.code}). Your cart is unchanged.`;
+        }
+        stateChangedInTurn = true;
+        return formatPlacedReply((placeCall.rawResult as any)?.order, null);
       };
 
       // Walk the provider chain on 429, 404 model_not_found, 5xx, empty completion, or TTFT timeout.
@@ -640,11 +1104,16 @@ export async function POST(req: Request) {
           return;
         }
 
-        if (
-          followupPlan &&
-          followupPlan.matchedDishName &&
-          (followupPlan.wantsAdd || followupPlan.isInquiry)
-        ) {
+        if (orderFlowIntent) {
+          const reply = await runDeterministicOrderFlow(orderFlowIntent);
+          if (reply) {
+            sendText(reply);
+            sendDone();
+            return;
+          }
+        }
+
+        if (followupPlan) {
           const reply = await runDeterministicFollowup(followupPlan);
           if (reply) {
             sendText(reply);
@@ -985,7 +1454,9 @@ export async function POST(req: Request) {
 
             const { trace, resultText, rawResult } = await executeBoundTool(user, name, rawArgs, {
               latestUserText,
-              ...(followupPlan?.matchedDishName
+              ...(followupPlan?.matchedDishes.length
+                ? { explicitNames: followupPlan.matchedDishes.map((d) => d.name) }
+                : followupPlan?.matchedDishName
                 ? { explicitNames: [followupPlan.matchedDishName] }
                 : {}),
             });

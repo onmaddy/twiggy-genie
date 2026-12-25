@@ -13,6 +13,7 @@ import { createIdempotencyKey, postWithIdempotency } from "@/lib/http-client";
 import {
   buildPlaceOrderErrorTrace,
   buildPlacedOrderTrace,
+  isHighValueConfirmReplyText,
   isPreviewActive,
   latestPreviewFromMessages,
   previewMatchesCart,
@@ -337,7 +338,8 @@ export default function Home() {
       const preview = activePreviewRef.current;
       return confirmPreview({
         userText: text,
-        confirmHighValue: Boolean(preview?.requiresHighValueConfirm),
+        confirmHighValue:
+          Boolean(preview?.requiresHighValueConfirm) && isHighValueConfirmReplyText(text),
       });
     },
     [confirmPreview]

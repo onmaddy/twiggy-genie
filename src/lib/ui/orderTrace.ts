@@ -6,6 +6,7 @@ import type {
   OrderPreviewItem,
   PlacedOrderReceipt,
 } from "@/lib/client-types";
+import { isExplicitHighValueConfirmation } from "@/lib/agent/orderFlow";
 
 function asRecord(value: unknown): Record<string, any> | null {
   return value && typeof value === "object" ? (value as Record<string, any>) : null;
@@ -162,15 +163,23 @@ export function previewMatchesCart(
 }
 
 // Only clear, explicit affirmative/confirmation phrases. Ambiguous words like
-// "ok"/"sure" must never place an order on their own.
+// "ok"/"sure" must never place an order on their own. Phrase-level commands
+// ("place my order", "confirm order", "order it", high-value confirmations)
+// always go to the server so the deterministic order-flow/preview firewall
+// and cart-hashed guardrails handle them.
 const CONFIRM_REPLY_RE =
-  /^(?:(?:yes|yeah|yep|y|confirm(?:\s+(?:the|my)?\s*order)?|confirmed|place(?:\s+(?:the|my))?\s+order|place\s+it|order\s+it|go\s+ahead|proceed|haan|han)(?:[\s,.!-]+(?:yes|confirm(?:\s+(?:the|my)?\s*order)?|confirmed|please|now|ji|haan))*)[\s.!]*$/i;
+  /^(?:(?:yes|yeah|yep|y|confirm|confirmed|go\s+ahead|proceed|haan|han)(?:[\s,.!-]+(?:yes|confirm|confirmed|please|now|ji|haan))*)[\s.!]*$/i;
 
 /** True for explicit yes/confirm replies that should execute an active preview. */
 export function isConfirmReplyText(text: string): boolean {
   const trimmed = String(text ?? "").trim();
   if (!trimmed || trimmed.length > 80) return false;
   return CONFIRM_REPLY_RE.test(trimmed);
+}
+
+/** True only when the reply explicitly confirms a >₹2,000 / high-value total. */
+export function isHighValueConfirmReplyText(text: string): boolean {
+  return isExplicitHighValueConfirmation(text);
 }
 
 /** Build a UI-safe place_order trace from the deterministic confirm endpoint response. */
@@ -218,19 +227,39 @@ export function buildPlaceOrderErrorTrace(
   };
 }
 
+const STALE_ORDER_ERROR_CODES = new Set([
+  "EMPTY_CART",
+  "CART_HASH_MISMATCH",
+  "CART_MODIFIED_AFTER_PREVIEW",
+  "INVALID_CONFIRMATION",
+  "CONFIRMATION_EXPIRED",
+  "CONFIRMATION_ALREADY_USED",
+]);
+
 /** Resolve the currently active preview by scanning traces in order. */
 export function latestPreviewFromMessages(messages: ChatMessage[]): OrderPreview | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const traces = messages[i].traces ?? [];
     for (let j = traces.length - 1; j >= 0; j--) {
       const trace = traces[j];
-      if (trace.isError) continue;
-      if (trace.name === "place_order") return null;
-      if (trace.name === "add_to_cart" || trace.name === "cancel_order") return null;
       if (trace.name === "preview_order") {
-        const preview = previewFromTrace(trace);
-        if (preview) return preview;
+        // A failed preview attempt (e.g. EMPTY_CART) supersedes any older
+        // preview snapshot so a stale preview banner is never left active.
+        if (trace.isError) return null;
+        return previewFromTrace(trace);
       }
+      if (trace.name === "place_order") {
+        // A failed placement caused by an empty/changed/expired cart means the
+        // old preview snapshot is no longer valid — clear it instead of
+        // showing a stale preview banner.
+        if (trace.isError) {
+          if (trace.errorCode && STALE_ORDER_ERROR_CODES.has(trace.errorCode)) return null;
+          continue;
+        }
+        return null;
+      }
+      if (trace.isError) continue;
+      if (trace.name === "add_to_cart" || trace.name === "cancel_order") return null;
     }
   }
   return null;

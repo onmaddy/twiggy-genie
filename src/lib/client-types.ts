@@ -70,6 +70,8 @@ export type PriorTurnHint = {
   restaurantId?: string;
   restaurantName?: string;
   dishNames?: string[];
+  /** Verified safe recommendation-card names shown in the previous turn. */
+  recommendedDishNames?: string[];
   assistantText?: string;
 };
 

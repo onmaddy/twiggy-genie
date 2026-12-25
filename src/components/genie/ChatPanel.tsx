@@ -3,6 +3,7 @@
 import * as React from "react";
 import {
   Clock,
+  Code2,
   Flame,
   Mic,
   MicOff,
@@ -21,6 +22,7 @@ import { OrderReceiptCard } from "./OrderReceipt";
 import { postWithIdempotency } from "@/lib/http-client";
 import {
   isConfirmReplyText,
+  isHighValueConfirmReplyText,
   isZeroResultMessage,
   receiptFromTrace,
 } from "@/lib/ui/orderTrace";
@@ -238,7 +240,10 @@ function buildPriorTurnHint(list: ChatMessage[]): PriorTurnHint | undefined {
   let restaurantId: string | undefined;
   let restaurantName: string | undefined;
   const dishNames: string[] = [];
+  let recommendedDishNames: string[] = [];
+  let fallbackRestaurantId: string | undefined;
   const traces = message.traces ?? [];
+  const messageText = message.content.toLowerCase();
   for (let i = traces.length - 1; i >= 0; i--) {
     const trace = traces[i];
     if (trace.name !== "get_menu" || trace.isError) continue;
@@ -250,19 +255,42 @@ function buildPriorTurnHint(list: ChatMessage[]): PriorTurnHint | undefined {
         const cleaned = cleanContextText(name);
         if (cleaned) dishNames.push(cleaned);
       }
+      // Match the UI card selection (mentioned dishes first, then trace order,
+      // capped at 3 cards) so "add this three in cart" resolves exactly the
+      // recommendation cards the user is looking at.
+      const seenDishIds = new Set<string>();
+      const uniqueRecs = (trace.recommendations ?? []).filter((dish) => {
+        const id = typeof dish?.id === "string" ? dish.id.trim() : "";
+        if (!id || seenDishIds.has(id)) return false;
+        seenDishIds.add(id);
+        return true;
+      });
+      recommendedDishNames = uniqueRecs
+        .map((dish, idx) => ({
+          dish,
+          idx,
+          mentioned: messageText.includes(String(dish.name ?? "").toLowerCase()) ? 1 : 0,
+        }))
+        .sort((a, b) => b.mentioned - a.mentioned || a.idx - b.idx)
+        .slice(0, 3)
+        .map((entry) => cleanContextText(entry.dish.name))
+        .filter(Boolean);
       break;
     }
+    // Memoized/duplicate get_menu traces may omit context; remember the
+    // restaurant id but keep scanning for an earlier trace with full context.
     const fromArgs = /restaurantId="([^"]+)"/.exec(trace.argsSummary)?.[1];
-    if (fromArgs) {
-      restaurantId = fromArgs;
-      break;
-    }
+    if (fromArgs && !fallbackRestaurantId) fallbackRestaurantId = fromArgs;
   }
+  if (!restaurantId && fallbackRestaurantId) restaurantId = fallbackRestaurantId;
   if (!restaurantId) return undefined;
   return {
     restaurantId,
     ...(restaurantName ? { restaurantName } : {}),
     dishNames: [...new Set(dishNames)].slice(0, 30),
+    ...(recommendedDishNames.length
+      ? { recommendedDishNames: [...new Set(recommendedDishNames)] }
+      : {}),
     assistantText: message.content.trim().slice(0, 600),
   };
 }
@@ -348,6 +376,7 @@ export const ChatPanel = React.forwardRef<
   const [speakReplies, setSpeakReplies] = React.useState(false);
   const [speechSupported, setSpeechSupported] = React.useState(false);
   const [ttsSupported, setTtsSupported] = React.useState(false);
+  const [showTraces, setShowTraces] = React.useState(false);
   const [phase, setPhase] = React.useState<string | null>(null);
 
   type ActiveRun = {
@@ -430,6 +459,12 @@ export const ChatPanel = React.forwardRef<
     const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
     setSpeechSupported(!!SR);
     setTtsSupported(typeof window !== "undefined" && "speechSynthesis" in window);
+    try {
+      const debug = new URLSearchParams(window.location.search).get("debug");
+      if (debug === "1" || debug === "true") setShowTraces(true);
+    } catch {
+      // Ignore unavailable URLSearchParams.
+    }
     return () => {
       try {
         recognitionRef.current?.stop?.();
@@ -678,7 +713,17 @@ export const ChatPanel = React.forwardRef<
 
     // Explicit confirmation after a live preview executes place_order directly
     // (no preview re-print, no duplicate submit while one is in flight).
-    if (activePreview && onConfirmReply && isConfirmReplyText(trimmed)) {
+    // >₹2,000 previews require the explicit high-value confirmation text and
+    // must never place off a plain "yes"/"confirm".
+    const highValueNeedsExplicit =
+      Boolean(activePreview?.requiresHighValueConfirm) &&
+      !isHighValueConfirmReplyText(trimmed);
+    if (
+      activePreview &&
+      onConfirmReply &&
+      isConfirmReplyText(trimmed) &&
+      !highValueNeedsExplicit
+    ) {
       if (confirming) {
         setDraft("");
         return;
@@ -902,25 +947,46 @@ export const ChatPanel = React.forwardRef<
         <span className="font-display text-sm font-semibold tracking-tight text-[var(--color-text-primary)]">
           Genie
         </span>
-        <span
-          className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-muted)]"
-          aria-live="polite"
-        >
-          {streaming ? (
-            <>
-              <span
-                className="h-1.5 w-1.5 rounded-full bg-[var(--color-brand-primary)] animate-pulse motion-reduce:animate-none"
-                aria-hidden="true"
-              />
-              {phase ?? "Working…"}
-            </>
-          ) : (
-            <>
-              <ShieldCheck size={12} className="text-[var(--color-veg-green)]" aria-hidden="true" />
-              Diet &amp; allergen guarded
-            </>
-          )}
-        </span>
+        <div className="ml-auto flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowTraces((v) => !v)}
+            aria-pressed={showTraces}
+            aria-label="Toggle developer traces"
+            title="Developer Traces"
+            className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] ${
+              showTraces
+                ? "border-[var(--color-border-strong)] bg-[var(--color-bg-subtle)] text-[var(--color-text-primary)]"
+                : "border-transparent text-[var(--color-text-muted)] hover:border-[var(--color-border-subtle)] hover:bg-[var(--color-bg-subtle)] hover:text-[var(--color-text-secondary)]"
+            }`}
+          >
+            <Code2 size={11} aria-hidden="true" />
+            <span className="hidden sm:inline">Developer Traces</span>
+          </button>
+          <span
+            className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-muted)]"
+            aria-live="polite"
+          >
+            {streaming ? (
+              <>
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-brand-primary)] animate-pulse motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+                <span className="truncate">{phase ?? "Working…"}</span>
+              </>
+            ) : (
+              <>
+                <ShieldCheck
+                  size={12}
+                  className="shrink-0 text-[var(--color-veg-green)]"
+                  aria-hidden="true"
+                />
+                <span className="truncate">Diet &amp; allergen guarded</span>
+              </>
+            )}
+          </span>
+        </div>
       </div>
 
       <div
@@ -1105,7 +1171,9 @@ export const ChatPanel = React.forwardRef<
                     </div>
                   )}
                   {receipt && <OrderReceiptCard receipt={receipt} />}
-                  {m.traces && m.traces.length > 0 && <ToolTraceGroup traces={m.traces} />}
+                  {showTraces && m.traces && m.traces.length > 0 && (
+                    <ToolTraceGroup traces={m.traces} />
+                  )}
                   {showStatus && (
                     <div
                       role={m.status === "error" ? "alert" : "status"}

@@ -11,6 +11,63 @@ function inr(value: number): string {
 }
 
 /** Compact, server-generated trusted state injected on every assistant turn. */
+export type PendingConfirmation = {
+  confirmationId: string;
+  totalAmount: number;
+  requiresHighValueConfirm: boolean;
+  expiresAt: Date;
+};
+
+/**
+ * Latest unused, unexpired preview confirmation bound to this user's exact
+ * current cart hash. Used by the deterministic "yes"/"confirm" checkout path
+ * so stale previews (empty/changed cart) can never place an order.
+ */
+export async function getPendingConfirmationForUser(
+  user: TGUser
+): Promise<PendingConfirmation | null> {
+  try {
+    const cart = await getCartPayload(user);
+    if (!cart.cart || cart.items.length === 0) return null;
+    const hash = computeCartHash(
+      cart.cart.restaurantId,
+      cart.items.map((i) => ({ dishId: i.dishId, quantity: i.quantity }))
+    );
+    const rows = await db
+      .select({
+        confirmationId: orderConfirmations.confirmationId,
+        totalAmount: orderConfirmations.totalAmount,
+        requiresHighValueConfirm: orderConfirmations.requiresHighValueConfirm,
+        expiresAt: orderConfirmations.expiresAt,
+      })
+      .from(orderConfirmations)
+      .where(
+        and(
+          eq(orderConfirmations.userId, user.id),
+          eq(orderConfirmations.cartHash, hash),
+          isNull(orderConfirmations.usedAt),
+          gt(orderConfirmations.expiresAt, new Date())
+        )
+      )
+      .orderBy(desc(orderConfirmations.createdAt))
+      .limit(1);
+    const row = rows[0];
+    if (!row) return null;
+    return {
+      confirmationId: row.confirmationId,
+      totalAmount: Number(row.totalAmount),
+      requiresHighValueConfirm: Boolean(row.requiresHighValueConfirm),
+      expiresAt: row.expiresAt,
+    };
+  } catch (err) {
+    console.warn(
+      "[pending-confirmation] lookup failed:",
+      err instanceof Error ? err.message : "unknown"
+    );
+    return null;
+  }
+}
+
 export async function buildAgentContext(user: TGUser): Promise<string> {
   const cartPromise = getCartPayload(user);
   const recentOrdersPromise = db
