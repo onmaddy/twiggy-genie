@@ -15,7 +15,9 @@ import {
 } from "@/lib/agent/providers";
 import { compactOlderToolResults } from "@/lib/agent/compact";
 import {
+  baseDishSlug,
   contextHasDishName,
+  detectRequestedCategory,
   extractDishNamesFromText,
   extractMenuContext,
   findDishInMenu,
@@ -40,7 +42,11 @@ import {
   guardrailRejection,
   stripDietaryWords,
 } from "@/lib/commerce/service";
-import { sanitizeUntrustedText } from "@/lib/commerce/guardrails";
+import {
+  checkAllergenCompliance,
+  checkDietCompliance,
+  sanitizeUntrustedText,
+} from "@/lib/commerce/guardrails";
 import type { DishRecommendation } from "@/lib/client-types";
 
 export const dynamic = "force-dynamic";
@@ -417,7 +423,12 @@ export async function POST(req: Request) {
           const lineTotal = Number.isFinite(rawLineTotal)
             ? rawLineTotal
             : (Number(item.unitPrice) || 0) * qty;
-          lines.push(`- ${qty} × ${name} — ${inr(lineTotal)}`);
+          const unitPrice = Number(item.unitPrice);
+          lines.push(
+            `- ${qty} × ${name} — ${inr(lineTotal)}${
+              Number.isFinite(unitPrice) ? ` (${inr(unitPrice)} each)` : ""
+            }`
+          );
         }
         const restaurantName =
           cleanOrderLabel(raw.restaurant?.name, 120) || "your restaurant";
@@ -477,19 +488,68 @@ export async function POST(req: Request) {
           const unitPrice = Number(item.unitPrice);
           itemLines.push(
             `- ${qty} × ${name} — ${inr(lineTotal)}${
-              Number.isFinite(unitPrice) && qty > 1
-                ? ` (${inr(unitPrice)} each)`
-                : ""
+              Number.isFinite(unitPrice) ? ` (${inr(unitPrice)} each)` : ""
             }`
           );
         }
         const header = `Order placed at ${restaurantName} — ${inr(total)}.${shortId}${etaPart}`;
         return itemLines.length ? `${header}\n\n${itemLines.join("\n")}` : header;
       };
+      const sanitizeAllergens = (raw: Record<string, any>): string[] =>
+        Array.isArray(raw.allergens)
+          ? raw.allergens
+              .filter((a: unknown): a is string => typeof a === "string" && a.trim().length > 0)
+              .map((a: string) => sanitizeUntrustedText(a).trim().slice(0, 24))
+              .filter(Boolean)
+              .slice(0, 4)
+          : [];
+      const recommendationFromRaw = (
+        raw: Record<string, any>,
+        ctx: { restaurantId?: string; restaurantName?: string }
+      ): DishRecommendation | null => {
+        const id = typeof raw.id === "string" ? raw.id.trim() : "";
+        const name = cleanOrderLabel(raw.name, 120);
+        if (!id || !name) return null;
+        const priceNum = Number(raw.price);
+        const price = Number.isFinite(priceNum) && priceNum >= 0 ? Math.round(priceNum) : null;
+        const allergens = sanitizeAllergens(raw);
+        const eta = Number(raw.etaMinutes);
+        const rawVeg = typeof raw.vegType === "string" ? raw.vegType : undefined;
+        const rawJain = typeof raw.jainFriendly === "boolean" ? raw.jainFriendly : undefined;
+        const rawSpice = Number(raw.spiceLevel);
+        const restaurantId =
+          ctx.restaurantId ??
+          (typeof raw.restaurantId === "string" ? raw.restaurantId : "");
+        if (!restaurantId) return null;
+        return {
+          id,
+          name,
+          price,
+          ...(rawVeg ? { vegType: rawVeg } : {}),
+          ...(typeof rawJain === "boolean" ? { jainFriendly: rawJain } : {}),
+          ...(Number.isFinite(rawSpice) && rawSpice > 0
+            ? { spiceLevel: Math.min(5, Math.round(rawSpice)) }
+            : {}),
+          ...(allergens.length ? { allergens } : {}),
+          ...(Number.isFinite(eta) && eta > 0 ? { etaMinutes: Math.round(eta) } : {}),
+          restaurantId,
+          ...(ctx.restaurantName ? { restaurantName: ctx.restaurantName } : {}),
+        };
+      };
+      const rawMenuDishes = (rawResult: unknown): Record<string, any>[] => {
+        if (!rawResult || typeof rawResult !== "object") return [];
+        const list = (rawResult as any).dishes;
+        if (!Array.isArray(list)) return [];
+        return list.filter(
+          (item: unknown): item is Record<string, any> =>
+            Boolean(item) && typeof item === "object"
+        );
+      };
       const recommendationsFor = (
         ctx: PriorMenuContext,
         rawResult: unknown,
-        orderedDishes?: PriorMenuDish[]
+        orderedDishes?: PriorMenuDish[],
+        opts?: { category?: "veg" | "egg" | "nonveg" | null; restrictToOrdered?: boolean }
       ): DishRecommendation[] => {
         const rawDishes =
           rawResult && typeof rawResult === "object" && Array.isArray((rawResult as any).dishes)
@@ -503,22 +563,23 @@ export async function POST(req: Request) {
         }
         const source: PriorMenuDish[] = [];
         const seenIds = new Set<string>();
+        const seenSlugs = new Set<string>();
         const push = (dish: PriorMenuDish | undefined) => {
           if (!dish || !dish.isSafeForUser || seenIds.has(dish.id)) return;
+          const raw = rawById.get(dish.id) ?? {};
+          const vegType = typeof raw.vegType === "string" ? raw.vegType : dish.vegType;
+          if (opts?.category && vegType !== opts.category) return;
+          const slug = baseDishSlug(dish.name);
+          if (slug && seenSlugs.has(slug)) return;
           seenIds.add(dish.id);
+          if (slug) seenSlugs.add(slug);
           source.push(dish);
         };
         if (orderedDishes?.length) orderedDishes.forEach(push);
-        ctx.dishes.forEach(push);
+        if (!opts?.restrictToOrdered) ctx.dishes.forEach(push);
         return source.slice(0, 6).map((d) => {
           const raw = rawById.get(d.id) ?? {};
-          const allergens = Array.isArray(raw.allergens)
-            ? raw.allergens
-                .filter((a: unknown): a is string => typeof a === "string" && a.trim().length > 0)
-                .map((a: string) => sanitizeUntrustedText(a).trim().slice(0, 24))
-                .filter(Boolean)
-                .slice(0, 4)
-            : [];
+          const allergens = sanitizeAllergens(raw);
           const eta = Number(raw.etaMinutes);
           const rawVeg = typeof raw.vegType === "string" ? raw.vegType : d.vegType;
           const rawJain =
@@ -548,13 +609,154 @@ export async function POST(req: Request) {
       const traceExtrasFor = (
         ctx: PriorMenuContext,
         rawResult?: unknown,
-        orderedDishes?: PriorMenuDish[]
+        orderedDishes?: PriorMenuDish[],
+        opts?: { category?: "veg" | "egg" | "nonveg" | null; restrictToOrdered?: boolean }
       ) => {
-        const recommendations = recommendationsFor(ctx, rawResult, orderedDishes);
+        const recommendations = recommendationsFor(ctx, rawResult, orderedDishes, opts);
         return {
           context: traceContextFor(ctx),
           ...(recommendations.length ? { recommendations } : {}),
         };
+      };
+
+      const RICE_FAMILY_RE = /\b(?:rice|biryani|pulao|khichdi)\b/i;
+      const PAIRING_PREFERENCE = [
+        "jeera rice",
+        "aloo paratha",
+        "dal makhani",
+        "lemon rice",
+        "paneer tikka salad",
+        "quinoa salad",
+        "sprouts chaat",
+        "chole bhature",
+        "gulab jamun",
+        "rasmalai",
+        "fruit custard",
+        "chocolate brownie",
+        "peanut chikki",
+        "veg thali",
+        "millet khichdi",
+      ];
+      const NON_RICE_PAIRING_PREFERENCE = PAIRING_PREFERENCE.filter(
+        (base) => !RICE_FAMILY_RE.test(base)
+      );
+      const isStrictlySafeRaw = (raw: Record<string, any>): boolean => {
+        if (!raw || typeof raw !== "object") return false;
+        if (raw.isSafeForUser !== true) return false;
+        if (!checkDietCompliance(user.diet, raw as any).allowed) return false;
+        if (!checkAllergenCompliance(user.allergens, raw as any).allowed) return false;
+        return true;
+      };
+      const isStrictlySafeCtxDish = (dish: PriorMenuDish): boolean => {
+        if (!dish || !dish.isSafeForUser) return false;
+        if (!checkDietCompliance(user.diet, dish as any).allowed) return false;
+        if (!checkAllergenCompliance(user.allergens, dish as any).allowed) return false;
+        return true;
+      };
+      /**
+       * Safe accompaniment suggestions attached AFTER a successful add only.
+       * Strictly profile-filtered (diet + allergens), excluded the added dish
+       * and every variant of its base, prefers complementary sides, and keeps
+       * rice out when the added dish is itself rice/biryani.
+       */
+      const pairingsFor = (
+        added: { id?: string; name?: string } | null | undefined,
+        menu: {
+          restaurantId?: string;
+          restaurantName?: string;
+          rawDishes?: Record<string, any>[];
+          ctxDishes?: PriorMenuDish[];
+        },
+        limit = 2
+      ): DishRecommendation[] => {
+        if (!added?.id && !added?.name) return [];
+        const addedSlug = baseDishSlug(added.name ?? "");
+        const addedIsRice = Boolean(addedSlug) && RICE_FAMILY_RE.test(addedSlug);
+        const prefList = addedIsRice ? NON_RICE_PAIRING_PREFERENCE : PAIRING_PREFERENCE;
+        type Candidate = { dish: DishRecommendation; base: string; score: number };
+        const byBase = new Map<string, Candidate>();
+        const consider = (raw: Record<string, any>) => {
+          const id = typeof raw.id === "string" ? raw.id.trim() : "";
+          const name = cleanOrderLabel(raw.name, 120);
+          if (!id || !name) return;
+          if (added?.id && id === added.id) return;
+          const base = baseDishSlug(name);
+          if (!base) return;
+          if (addedSlug && base === addedSlug) return;
+          if (addedIsRice && RICE_FAMILY_RE.test(base)) return;
+          const rec = recommendationFromRaw(raw, {
+            restaurantId: menu.restaurantId,
+            restaurantName: menu.restaurantName,
+          });
+          if (!rec) return;
+          const prefIndex = prefList.indexOf(base);
+          const score = (prefIndex >= 0 ? 1000 - prefIndex : 0) + Number(raw.rating ?? 0);
+          const existing = byBase.get(base);
+          if (!existing || score > existing.score) {
+            byBase.set(base, { dish: rec, base, score });
+          }
+        };
+        const raws = (menu.rawDishes ?? []).filter(
+          (item): item is Record<string, any> => Boolean(item) && typeof item === "object"
+        );
+        if (raws.length) {
+          for (const raw of raws) {
+            if (!isStrictlySafeRaw(raw)) continue;
+            consider(raw);
+          }
+        } else {
+          for (const dish of menu.ctxDishes ?? []) {
+            if (!isStrictlySafeCtxDish(dish)) continue;
+            consider({
+              id: dish.id,
+              name: dish.name,
+              price: dish.price,
+              vegType: dish.vegType,
+              jainFriendly: dish.jainFriendly,
+              spiceLevel: dish.spiceLevel,
+              rating: dish.rating,
+              isSafeForUser: dish.isSafeForUser,
+            });
+          }
+        }
+        const chosen: Candidate[] = [];
+        const chosenBases = new Set<string>();
+        for (const base of prefList) {
+          const match = byBase.get(base);
+          if (!match || chosenBases.has(base)) continue;
+          chosen.push(match);
+          chosenBases.add(base);
+          if (chosen.length >= limit) break;
+        }
+        if (chosen.length < limit) {
+          const rest = Array.from(byBase.values())
+            .filter((c) => !chosenBases.has(c.base))
+            .sort(
+              (a, b) =>
+                b.score - a.score || a.dish.name.localeCompare(b.dish.name)
+            );
+          for (const candidate of rest) {
+            chosen.push(candidate);
+            chosenBases.add(candidate.base);
+            if (chosen.length >= limit) break;
+          }
+        }
+        return chosen.slice(0, limit).map((c) => c.dish);
+      };
+      const diversifyByBaseSlug = (
+        dishes: PriorMenuDish[],
+        limit: number
+      ): PriorMenuDish[] => {
+        const seen = new Set<string>();
+        const out: PriorMenuDish[] = [];
+        for (const dish of dishes) {
+          const slug = baseDishSlug(dish.name) || dish.id;
+          if (seen.has(slug)) continue;
+          seen.add(slug);
+          out.push(dish);
+          if (out.length >= limit) break;
+        }
+        return out;
       };
       const formatDishBullet = (dish: PriorMenuDish): string => {
         const meta: string[] = [];
@@ -628,8 +830,8 @@ export async function POST(req: Request) {
             ctxForDiscovery.dishes,
             latestUserText
           );
-          // Variant-preserving key so "Dabeli (Large)" and "Dabeli (Regular)"
-          // count as distinct menu items when suggesting alternatives.
+          // Exclude both full normalized names and base-dish slugs so a
+          // variant of an already-shown/added dish never reappears as "other".
           const normalizeDishKey = (value: string) =>
             value
               .toLowerCase()
@@ -638,10 +840,13 @@ export async function POST(req: Request) {
               .trim();
           const excludedIds = new Set<string>();
           const excludedKeys = new Set<string>();
+          const excludedBaseSlugs = new Set<string>();
           if (plan.alternative) {
             for (const name of plan.excludeDishNames ?? []) {
               const key = normalizeDishKey(name);
               if (key) excludedKeys.add(key);
+              const slug = baseDishSlug(name);
+              if (slug) excludedBaseSlugs.add(slug);
             }
             try {
               const cartPayload = await getCartPayload(user);
@@ -649,6 +854,8 @@ export async function POST(req: Request) {
                 if (item.dishId) excludedIds.add(item.dishId);
                 const key = normalizeDishKey(item.name ?? "");
                 if (key) excludedKeys.add(key);
+                const slug = baseDishSlug(item.name ?? "");
+                if (slug) excludedBaseSlugs.add(slug);
               }
             } catch {
               // Cart lookup is best-effort; exclusions still use shown dishes.
@@ -658,32 +865,30 @@ export async function POST(req: Request) {
             ? allSafeRanked.filter(
                 (d) =>
                   !excludedIds.has(d.id) &&
-                  !excludedKeys.has(normalizeDishKey(d.name))
+                  !excludedKeys.has(normalizeDishKey(d.name)) &&
+                  !excludedBaseSlugs.has(baseDishSlug(d.name))
               )
             : allSafeRanked;
-          // If the user asked for a category and no fresh dish data supports a
-          // specific veg type, fall back to the cached context's category tag.
           const category = plan.requestedCategory;
           const restaurantName = ctxForDiscovery.restaurantName ?? "this restaurant";
-          const categoryMatches = category
+          // Strict category-only primary picks (never mix veg sides into
+          // non-veg discovery) diversified to one dish per base slug so menu
+          // variants like 3x Chicken Kathi Roll never fill the list.
+          const categoryPool = category
             ? safeRanked.filter((d) => d.vegType === category)
-            : [];
-          const primary = category ? categoryMatches.slice(0, 3) : safeRanked.slice(0, 4);
+            : safeRanked;
+          const primary = diversifyByBaseSlug(categoryPool, category ? 3 : 4);
           const primaryIds = new Set(primary.map((d) => d.id));
-          const sides = category
-            ? safeRanked
-                .filter((d) => !primaryIds.has(d.id) && d.vegType !== category)
-                .slice(0, 2)
-            : [];
-          const sideIds = new Set(sides.map((d) => d.id));
-          const orderedDishes = [
-            ...primary,
-            ...sides,
-            ...safeRanked.filter((d) => !primaryIds.has(d.id) && !sideIds.has(d.id)),
-          ];
+          const restSafe = safeRanked.filter((d) => !primaryIds.has(d.id));
+          const orderedDishes = category
+            ? [...primary, ...categoryPool.filter((d) => !primaryIds.has(d.id))]
+            : [...primary, ...restSafe];
           send({
             ...menuCall.trace,
-            ...traceExtrasFor(ctxForDiscovery, rawResult, orderedDishes),
+            ...traceExtrasFor(ctxForDiscovery, rawResult, orderedDishes, {
+              category,
+              restrictToOrdered: true,
+            }),
           });
           if (plan.alternative && !primary.length) {
             return `I've already shown or added all the safe ${
@@ -705,18 +910,7 @@ export async function POST(req: Request) {
               ? "veg"
               : null;
           if (category && !primary.length) {
-            const alt = safeRanked.slice(0, 3);
-            if (!alt.length) {
-              return `I couldn't find any ${categoryLabel} dishes safe for your profile at ${restaurantName}. Your cart was not changed.`;
-            }
-            rememberDiscoveryDishes(
-              user.id,
-              restaurantId,
-              alt.map((d) => d.name)
-            );
-            return `I couldn't find any ${categoryLabel} dishes at ${restaurantName} that are safe for your diet and allergens. Safe options from this menu:\n${alt
-              .map(formatDishBullet)
-              .join("\n")}\n\nYour cart was not changed.`;
+            return `I couldn't find any ${categoryLabel} dishes at ${restaurantName} that are safe for your diet and allergens. Your cart was not changed.`;
           }
           if (!primary.length) {
             return `I couldn't find any safe dishes at ${restaurantName} for your profile. Your cart was not changed.`;
@@ -724,7 +918,7 @@ export async function POST(req: Request) {
           rememberDiscoveryDishes(
             user.id,
             restaurantId,
-            [...primary, ...sides].map((d) => d.name)
+            primary.map((d) => d.name)
           );
           const lines: string[] = [];
           lines.push(
@@ -735,11 +929,6 @@ export async function POST(req: Request) {
               : `Here are safe picks from ${restaurantName}:`
           );
           lines.push(...primary.map(formatDishBullet));
-          if (sides.length) {
-            lines.push("");
-            lines.push("Optional safe sides:");
-            lines.push(...sides.map(formatDishBullet));
-          }
           lines.push("");
           lines.push(
             'Want me to add any of these? Just say "add <dish name>" or "order it".'
@@ -955,8 +1144,8 @@ export async function POST(req: Request) {
             dishId: freshDish.id,
             quantity: addQty,
           });
-          send(added.trace);
           if (added.trace.isError) {
+            send(added.trace);
             const err = parseToolError(added.resultText);
             outcomes.push({
               ok: false,
@@ -967,6 +1156,21 @@ export async function POST(req: Request) {
             });
             continue;
           }
+          const addedPairings = pairingsFor(
+            { id: freshDish.id, name: freshDish.name },
+            {
+              restaurantId,
+              restaurantName,
+              rawDishes: rawMenuDishes(menuCall.rawResult ?? menuCall.resultText),
+              ctxDishes: ctxForCheck.dishes,
+            },
+            2
+          );
+          send(
+            addedPairings.length
+              ? { ...added.trace, pairings: addedPairings }
+              : added.trace
+          );
           try {
             const parsedCart = JSON.parse(added.resultText);
             const total = Number(parsedCart?.totalAmount ?? parsedCart?.grand_total);
@@ -1309,6 +1513,10 @@ export async function POST(req: Request) {
         let highValuePreviewTotal: number | null = null;
         const successes: SuccessfulAction[] = [];
         const menuCache = new Map<string, string>();
+        const rawMenuByRestaurant = new Map<
+          string,
+          { restaurantName?: string; rawDishes: Record<string, any>[] }
+        >();
         const verifiedDishIds = new Set<string>();
         let searchExecutedCount = 0;
         let lastSearchKey: string | null = null;
@@ -1679,6 +1887,18 @@ export async function POST(req: Request) {
                   activeMenuCtxForTurn = menuContextForTurn;
                   rememberMenuContext(user.id, menuContextForTurn);
                 }
+                const menuRid = String(
+                  menuContextForTurn?.restaurantId ?? rawArgs.restaurantId ?? ""
+                ).trim();
+                const rawDishesForMenu = rawMenuDishes(rawResult ?? resultText);
+                if (menuRid && rawDishesForMenu.length) {
+                  rawMenuByRestaurant.set(menuRid, {
+                    ...(menuContextForTurn?.restaurantName
+                      ? { restaurantName: menuContextForTurn.restaurantName }
+                      : {}),
+                    rawDishes: rawDishesForMenu,
+                  });
+                }
                 try {
                   const parsed = JSON.parse(resultText);
                   const list = Array.isArray(parsed?.safe_dishes)
@@ -1742,11 +1962,83 @@ export async function POST(req: Request) {
                 }
               }
             }
-            send(
-              menuContextForTurn
-                ? { ...trace, ...traceExtrasFor(menuContextForTurn, rawResult) }
-                : trace
-            );
+            let pairingExtras: { pairings?: DishRecommendation[] } = {};
+            if (name === "add_to_cart" && !trace.isError) {
+              const addedDishId =
+                typeof rawArgs.dishId === "string" ? rawArgs.dishId.trim() : "";
+              let foundAdded:
+                | {
+                    id: string;
+                    name: string;
+                    restaurantId: string;
+                    restaurantName?: string;
+                    rawDishes: Record<string, any>[];
+                    ctxDishes: PriorMenuDish[];
+                  }
+                | null = null;
+              if (addedDishId) {
+                for (const [rid, menu] of rawMenuByRestaurant) {
+                  const hit = menu.rawDishes.find(
+                    (dish) => String(dish?.id ?? "") === addedDishId
+                  );
+                  if (!hit) continue;
+                  foundAdded = {
+                    id: addedDishId,
+                    name: String(hit.name ?? ""),
+                    restaurantId: rid,
+                    ...(menu.restaurantName
+                      ? { restaurantName: menu.restaurantName }
+                      : {}),
+                    rawDishes: menu.rawDishes,
+                    ctxDishes:
+                      activeMenuCtxForTurn?.restaurantId === rid
+                        ? activeMenuCtxForTurn.dishes
+                        : [],
+                  };
+                  break;
+                }
+                if (!foundAdded && activeMenuCtxForTurn) {
+                  const hitCtx = activeMenuCtxForTurn.dishes.find(
+                    (dish) => dish.id === addedDishId
+                  );
+                  if (hitCtx) {
+                    const rid = activeMenuCtxForTurn.restaurantId;
+                    foundAdded = {
+                      id: hitCtx.id,
+                      name: hitCtx.name,
+                      restaurantId: rid,
+                      ...(activeMenuCtxForTurn.restaurantName
+                        ? { restaurantName: activeMenuCtxForTurn.restaurantName }
+                        : {}),
+                      rawDishes: rawMenuByRestaurant.get(rid)?.rawDishes ?? [],
+                      ctxDishes: activeMenuCtxForTurn.dishes,
+                    };
+                  }
+                }
+              }
+              if (foundAdded) {
+                const pairings = pairingsFor(
+                  { id: foundAdded.id, name: foundAdded.name },
+                  {
+                    restaurantId: foundAdded.restaurantId,
+                    restaurantName: foundAdded.restaurantName,
+                    rawDishes: foundAdded.rawDishes,
+                    ctxDishes: foundAdded.ctxDishes,
+                  },
+                  2
+                );
+                if (pairings.length) pairingExtras = { pairings };
+              }
+            }
+            send({
+              ...trace,
+              ...(menuContextForTurn
+                ? traceExtrasFor(menuContextForTurn, rawResult, undefined, {
+                    category: detectRequestedCategory(latestUserText),
+                  })
+                : {}),
+              ...pairingExtras,
+            });
             toolMessages.push({ role: "tool", toolCallId: call.id, name, content: resultText });
             if (!trace.isError) {
               const compact = (() => {

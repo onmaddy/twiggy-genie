@@ -59,9 +59,9 @@ export function OrderReceiptCard({ receipt }: { receipt: PlacedOrderReceipt }) {
                   </span>
                 )}
                 <span className="min-w-0">
-                  {item.name}{" "}
-                  <span className="font-mono tabular-nums text-[var(--color-text-muted)]">
-                    × {item.quantity}
+                  <span className="block">{item.name}</span>
+                  <span className="mt-0.5 block font-mono text-[10px] tabular-nums text-[var(--color-text-muted)]">
+                    {inr(item.unitPrice)} × {item.quantity}
                   </span>
                 </span>
               </span>

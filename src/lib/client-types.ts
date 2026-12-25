@@ -64,6 +64,8 @@ export type ChatToolTrace = {
   };
   /** Verified safe dishes from this get_menu result for compact UI cards. */
   recommendations?: DishRecommendation[];
+  /** Safe accompaniment suggestions attached ONLY to successful add_to_cart traces. */
+  pairings?: DishRecommendation[];
 };
 
 export type PriorTurnHint = {

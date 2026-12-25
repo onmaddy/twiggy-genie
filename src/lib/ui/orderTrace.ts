@@ -271,12 +271,29 @@ const ZERO_RESULT_TEXT_RE =
 /** True when the completed assistant turn returned no usable restaurant/dish matches. */
 export function isZeroResultMessage(message: ChatMessage): boolean {
   if (message.role !== "assistant" || !message.content.trim()) return false;
+  if (message.status === "streaming" || message.status === "error" || message.status === "interrupted") {
+    return false;
+  }
   const traces = message.traces ?? [];
-  // Only the latest search/menu outcome matters: a broadened retry that found
-  // results must not leave zero-result recovery chips on a successful turn.
+  // Only actual search/menu outcomes count: recovery chips must never appear
+  // on state-changing turns, receipts, errors, or successful results.
   let lastOutcome: "zero" | "ok" | null = null;
+  let sawStateChange = false;
+  let sawErrorTrace = false;
   for (const trace of traces) {
-    if (trace.isError) continue;
+    if (trace.isError) {
+      sawErrorTrace = true;
+      continue;
+    }
+    if (
+      trace.name === "add_to_cart" ||
+      trace.name === "preview_order" ||
+      trace.name === "place_order" ||
+      trace.name === "cancel_order"
+    ) {
+      sawStateChange = true;
+      continue;
+    }
     const result = asRecord(trace.result);
     if (!result) continue;
     if (trace.name === "search_restaurants") {
@@ -286,8 +303,12 @@ export function isZeroResultMessage(message: ChatMessage): boolean {
       lastOutcome = Number(result.safeDishCount) === 0 && !hasRecs ? "zero" : "ok";
     }
   }
+  if (sawStateChange) return false;
   if (lastOutcome === "zero") return true;
-  if (lastOutcome === "ok") return false;
+  if (lastOutcome === "ok" || sawErrorTrace) return false;
+  // Traces exist but no search/menu outcome (e.g. cart-only turn): no chips.
+  if (traces.length > 0) return false;
+  // Legacy/untraced assistant reply fallback.
   return ZERO_RESULT_TEXT_RE.test(message.content);
 }
 

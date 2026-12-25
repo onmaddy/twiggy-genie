@@ -8,7 +8,7 @@ import { ProfileDrawer } from "@/components/genie/ProfileDrawer";
 import { ChatPanel, type ChatPanelHandle } from "@/components/genie/ChatPanel";
 import { CartPanel, type CartMutationResult } from "@/components/genie/CartPanel";
 import { OrderTracker } from "@/components/genie/OrderTracker";
-import { inr } from "@/lib/utils";
+import { formatEta, inr } from "@/lib/utils";
 import { createIdempotencyKey, postWithIdempotency } from "@/lib/http-client";
 import {
   buildPlaceOrderErrorTrace,
@@ -294,8 +294,20 @@ export default function Home() {
         // never fall back to preview totals/items for display.
         const trace = buildPlacedOrderTrace(data, argsSummary, durationMs);
         const receipt = trace ? receiptFromTrace(trace) : null;
+        const committedLines = receipt
+          ? receipt.items.map(
+              (item) =>
+                `- ${item.quantity} × ${item.name} — ${inr(item.lineTotal)} (${inr(item.unitPrice)} each)`
+            )
+          : [];
         const assistantText = receipt
-          ? `Order placed at ${receipt.restaurantName || "your restaurant"} — ${inr(receipt.totalAmount)}. Order #${receipt.orderId.slice(0, 8)} confirmed.`
+          ? `Order placed at ${receipt.restaurantName || "your restaurant"} — ${inr(receipt.totalAmount)}.${
+              receipt.etaMinutes != null && receipt.etaMinutes > 0
+                ? ` ETA ${formatEta(receipt.etaMinutes)}.`
+                : ""
+            } Order #${receipt.orderId.slice(0, 8)} confirmed.${
+              committedLines.length ? `\n\n${committedLines.join("\n")}` : ""
+            }`
           : "Order confirmed. Check Live Orders for the committed receipt.";
         const newMessages: ChatMessage[] = [];
         if (opts.userText) {

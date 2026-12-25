@@ -259,12 +259,14 @@ export function CartPanel({
               const itemPending = pendingItem === item.dishId;
               return (
                 <div key={item.cartItemId} className="flex items-start gap-3 py-3.5">
-                  <DishThumb
-                    name={item.name}
-                    className="aspect-[4/3] w-[68px] border border-[var(--color-border-subtle)]"
-                    iconSize={18}
-                    showCaption
-                  />
+                  <div className="w-[80px] shrink-0">
+                    <DishThumb
+                      name={item.name}
+                      className="aspect-[4/3] w-full border border-[var(--color-border-subtle)]"
+                      iconSize={18}
+                      showCaption
+                    />
+                  </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-start justify-between gap-2">
                       <p className="text-sm font-medium leading-snug text-[var(--color-text-primary)]">

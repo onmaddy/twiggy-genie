@@ -135,6 +135,20 @@ function stripVariantName(name: unknown): string {
     .trim();
 }
 
+/**
+ * Normalized base-dish slug with variant suffixes removed and punctuation
+ * folded to single spaces ("Butter Chicken (Combo)" -> "butter chicken").
+ * Used to diversify discovery picks and exclude every variant of a dish that
+ * was already shown/added.
+ */
+export function baseDishSlug(name: unknown): string {
+  return stripVariantName(name)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

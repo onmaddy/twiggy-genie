@@ -12,11 +12,12 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  UtensilsCrossed,
   Volume2,
   VolumeX,
 } from "lucide-react";
 import { Button, Card, Input } from "@/components/ui/primitives";
-import { DishRecommendationCard, ToolTraceGroup } from "./ToolTrace";
+import { DishRecommendationCard, PairingCard, ToolTraceGroup } from "./ToolTrace";
 import { OrderTracker } from "./OrderTracker";
 import { OrderReceiptCard } from "./OrderReceipt";
 import { postWithIdempotency } from "@/lib/http-client";
@@ -221,6 +222,50 @@ function cleanContextText(value: unknown, maxChars = 80): string {
     .slice(0, maxChars);
 }
 
+/** Client mirror of the server base-dish slug (variant suffixes removed). */
+function baseDishSlugClient(name: unknown): string {
+  return String(name ?? "")
+    .replace(/\s*\([^)]*\)\s*/g, " ")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Extract an explicit ₹ budget cap from the user's query, if any. */
+function extractBudgetCap(text: string): number | null {
+  const raw = String(text ?? "");
+  const patterns = [
+    /(?:₹|\brs\.?\b|\binr\b)\s*([\d,]+)/i,
+    /\b(?:under|below|less\s+than|upto|up\s*to|within|max(?:imum)?|budget(?:\s+of)?|around)\s*(?:₹|rs\.?|inr)?\s*([\d,]+)(?!\s*(?:min|mins|minutes?|km|hrs?|hours?))\b/i,
+    /\b([\d,]+)\s*(?:rs\.?|rupees?|inr)\b/i,
+  ];
+  for (const re of patterns) {
+    const match = raw.match(re);
+    if (!match) continue;
+    const n = Number(match[1].replace(/,/g, ""));
+    if (Number.isFinite(n) && n >= 10 && n <= 100_000) return Math.round(n);
+  }
+  return null;
+}
+
+/**
+ * Constraint-preserving zero-result recovery prompts. They keep the user's
+ * explicit budget cap (when present) and only invite budget-safe alternative
+ * discovery — never asking to drop diet or allergen protections.
+ */
+function recoveryPromptsForText(text: string): string[] {
+  const cap = extractBudgetCap(text);
+  const under = cap != null ? ` under ₹${cap.toLocaleString("en-IN")}` : "";
+  return [
+    `Show safe options${under}`,
+    `Suggest another safe cuisine${under}`,
+    `Show other open restaurants${under}`,
+  ];
+}
+
+const RECOVERY_LABELS = ["Safe options", "Another cuisine", "Other restaurants"];
+
 /** Extract prior-turn menu context from the last completed assistant traces. */
 function buildPriorTurnHint(list: ChatMessage[]): PriorTurnHint | undefined {
   let assistantIdx = -1;
@@ -259,10 +304,14 @@ function buildPriorTurnHint(list: ChatMessage[]): PriorTurnHint | undefined {
       // capped at 3 cards) so "add this three in cart" resolves exactly the
       // recommendation cards the user is looking at.
       const seenDishIds = new Set<string>();
+      const seenDishSlugs = new Set<string>();
       const uniqueRecs = (trace.recommendations ?? []).filter((dish) => {
         const id = typeof dish?.id === "string" ? dish.id.trim() : "";
         if (!id || seenDishIds.has(id)) return false;
+        const slug = baseDishSlugClient(dish.name);
+        if (slug && seenDishSlugs.has(slug)) return false;
         seenDishIds.add(id);
+        if (slug) seenDishSlugs.add(slug);
         return true;
       });
       recommendedDishNames = uniqueRecs
@@ -305,12 +354,17 @@ function recommendationsForMessage(
     if (trace.name !== "get_menu" || trace.isError) continue;
     const recs = trace.recommendations ?? [];
     if (!recs.length) continue;
-    // Deduplicate strictly by dishId before ranking/rendering cards.
+    // Deduplicate by dishId AND base-dish slug so variants of the same dish
+    // never fill the primary cards.
     const seenDishIds = new Set<string>();
+    const seenDishSlugs = new Set<string>();
     const uniqueRecs = recs.filter((dish) => {
       const id = typeof dish?.id === "string" ? dish.id.trim() : "";
       if (!id || seenDishIds.has(id)) return false;
+      const slug = baseDishSlugClient(dish.name);
+      if (slug && seenDishSlugs.has(slug)) return false;
       seenDishIds.add(id);
+      if (slug) seenDishSlugs.add(slug);
       return true;
     });
     if (!uniqueRecs.length) continue;
@@ -327,6 +381,33 @@ function recommendationsForMessage(
     return { items: ranked, restaurantName: trace.context?.restaurantName };
   }
   return null;
+}
+
+/**
+ * Safe accompaniment cards attached ONLY to successful add_to_cart traces.
+ * Kept separate from primary recommendations so follow-up "add these" hints
+ * only resolve primary verified picks.
+ */
+function pairingsForMessage(m: ChatMessage): DishRecommendation[] {
+  if (m.role !== "assistant") return [];
+  const traces = m.traces ?? [];
+  const seenIds = new Set<string>();
+  const seenSlugs = new Set<string>();
+  const out: DishRecommendation[] = [];
+  for (const trace of traces) {
+    if (trace.name !== "add_to_cart" || trace.isError) continue;
+    for (const dish of trace.pairings ?? []) {
+      const id = typeof dish?.id === "string" ? dish.id.trim() : "";
+      if (!id || seenIds.has(id)) continue;
+      const slug = baseDishSlugClient(dish.name);
+      if (slug && seenSlugs.has(slug)) continue;
+      seenIds.add(id);
+      if (slug) seenSlugs.add(slug);
+      out.push(dish);
+      if (out.length >= 2) return out;
+    }
+  }
+  return out;
 }
 
 export type ChatPanelHandle = {
@@ -1038,6 +1119,7 @@ export const ChatPanel = React.forwardRef<
           messages.map((m, idx) => {
             const isLast = idx === messages.length - 1;
             const recs = m.role === "assistant" ? recommendationsForMessage(m) : null;
+            const pairings = m.role === "assistant" ? pairingsForMessage(m) : [];
             const receipt = m.role === "assistant" ? receiptForMessage(m) : null;
             const placedOrderId =
               m.role === "assistant"
@@ -1045,8 +1127,21 @@ export const ChatPanel = React.forwardRef<
                 : null;
             const showZeroResultChips =
               m.role === "assistant" &&
-              m.status !== "streaming" &&
+              (m.status === undefined || m.status === "done") &&
               isZeroResultMessage(m);
+            let priorUserText = "";
+            if (showZeroResultChips) {
+              for (let j = idx - 1; j >= 0; j--) {
+                const candidate = messages[j];
+                if (candidate.role === "user" && candidate.content.trim()) {
+                  priorUserText = candidate.content;
+                  break;
+                }
+              }
+            }
+            const recoveryPrompts = showZeroResultChips
+              ? recoveryPromptsForText(priorUserText)
+              : [];
             const showStatus =
               m.role === "assistant" &&
               m.status !== undefined &&
@@ -1135,6 +1230,26 @@ export const ChatPanel = React.forwardRef<
                       </div>
                     </div>
                   )}
+                  {m.role === "assistant" && pairings.length > 0 && (
+                    <div className="mt-2.5">
+                      <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-[var(--color-text-muted)]">
+                        <UtensilsCrossed
+                          size={12}
+                          className="text-[var(--color-brand-primary)]"
+                          aria-hidden="true"
+                        />
+                        Safe pairing ideas
+                        {pairings[0].restaurantName
+                          ? ` from ${cleanContextText(pairings[0].restaurantName)}`
+                          : ""}
+                      </p>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {pairings.map((dish) => (
+                          <PairingCard key={dish.id} dish={dish} />
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {showZeroResultChips && (
                     <div
                       className="mt-2.5 flex flex-wrap items-center gap-2"
@@ -1144,30 +1259,18 @@ export const ChatPanel = React.forwardRef<
                       <span className="text-[11px] font-medium text-[var(--color-text-muted)]">
                         Try a quick change:
                       </span>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => send("Drop the spice filter and show safe options")}
-                      >
-                        Drop spice
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => send("Raise my budget and show safe options")}
-                      >
-                        Raise budget
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => send("Show all safe options")}
-                      >
-                        All safe options
-                      </Button>
+                      {recoveryPrompts.map((prompt, promptIdx) => (
+                        <Button
+                          key={prompt}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          title={prompt}
+                          onClick={() => send(prompt)}
+                        >
+                          {RECOVERY_LABELS[promptIdx] ?? "Try again"}
+                        </Button>
+                      ))}
                     </div>
                   )}
                   {receipt && <OrderReceiptCard receipt={receipt} />}

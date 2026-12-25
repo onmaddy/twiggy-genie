@@ -196,6 +196,38 @@ export function ToolTracePill({
 
 type CartMutationOutcome = { ok: boolean; error?: string };
 
+/** Compact visual pairing card (accompaniment suggestion, no cart mutation). */
+export function PairingCard({ dish }: { dish: DishRecommendation }) {
+  return (
+    <article className="flex min-w-0 items-center gap-2.5 rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-2">
+      <div className="w-[80px] shrink-0 sm:w-[88px]">
+        <DishThumb
+          name={dish.name}
+          className="aspect-[4/3] w-full border border-[var(--color-border-subtle)]"
+          iconSize={16}
+          rounded="rounded-[8px]"
+          showCaption
+        />
+      </div>
+      <div className="min-w-0 flex-1">
+        <p className="line-clamp-2 text-xs font-semibold leading-snug text-[var(--color-text-primary)]">
+          {dish.name}
+        </p>
+        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+          {dish.vegType && (
+            <FssaiMark vegType={dish.vegType} jainFriendly={Boolean(dish.jainFriendly)} />
+          )}
+          {dish.price != null && (
+            <span className="ml-auto shrink-0 font-mono text-[11px] font-semibold tabular-nums text-[var(--color-text-primary)]">
+              {inr(dish.price)}
+            </span>
+          )}
+        </div>
+      </div>
+    </article>
+  );
+}
+
 /** Compact grounded dish card from verified get_menu data. */
 export function DishRecommendationCard({
   dish,

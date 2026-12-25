@@ -9,6 +9,9 @@ import { getDishMedia } from "@/lib/ui/dishMedia";
  * /images/dishes/ for the dish slug; onError retries the local category SVG
  * tile and finally degrades to the warm gradient + icon. Never uses an
  * external/hotlinked URL.
+ *
+ * When a caption is shown with an image, the caption renders BELOW the
+ * clipped media box (never overlaid or clipped inside it).
  */
 export function DishThumb({
   name,
@@ -39,12 +42,14 @@ export function DishThumb({
 
   const Icon = media.Icon;
   const currentSrc = candidates[attempt];
+  const withCaption = showCaption && Boolean(currentSrc);
 
-  return (
+  const mediaBox = (
     <span
       className={cn(
         "relative inline-flex shrink-0 items-center justify-center overflow-hidden",
         rounded,
+        withCaption && "w-full",
         className
       )}
       style={{ background: media.gradient }}
@@ -66,11 +71,17 @@ export function DishThumb({
       ) : (
         <Icon size={iconSize} className="text-[var(--color-text-secondary)]/75" />
       )}
-      {showCaption && currentSrc && (
-        <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-white/85 px-1 py-0.5 text-center text-[8px] font-medium leading-tight text-[var(--color-text-secondary)]">
-          {caption}
-        </span>
-      )}
+    </span>
+  );
+
+  if (!withCaption) return mediaBox;
+
+  return (
+    <span className="flex w-full shrink-0 flex-col">
+      {mediaBox}
+      <span className="mt-1 block text-center text-[9px] leading-tight text-[var(--color-text-muted)]">
+        {caption}
+      </span>
     </span>
   );
 }

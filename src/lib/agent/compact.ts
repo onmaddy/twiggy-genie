@@ -111,6 +111,136 @@ function explicitDishMatches(dishes: any[], ctx: CompactContext): Set<string> {
   return matches;
 }
 
+const MENU_QUERY_FILLER_WORDS = new Set([
+  "about", "aaj", "all", "allergic", "allergies", "allergy", "am", "and", "andar",
+  "another", "any", "anything", "approx", "approximately", "are", "around", "available",
+  "avoid", "be", "been", "being", "below", "best", "bhai", "bro", "budget", "can",
+  "chahiye", "chaiye", "cheap", "could", "craving", "de", "dega", "delivery", "dena",
+  "dijiye", "dish", "dishes", "do", "dost", "drop", "either", "else", "everything",
+  "filter", "fine", "for", "free", "from", "get", "give", "good", "great", "hai", "hain",
+  "have", "ho", "i", "im", "in", "inr", "intolerant", "is", "it", "jaldi", "just", "ka",
+  "kam", "kar", "karo", "karna", "ke", "khaana", "khaane", "khana", "khane", "ki", "koi",
+  "kuch", "lagao", "lagado", "less", "level", "light", "like", "liye", "lunch", "mangade",
+  "mangado", "mangwa", "mangwana", "mangwade", "mangwao", "max", "maximum", "me", "meal",
+  "mein", "min", "mins", "minute", "minutes", "more", "mujhe", "my", "na", "nahi",
+  "near", "need", "nice", "no", "not", "now", "of", "ok", "okay", "on", "only", "open",
+  "option", "options", "or", "order", "other", "please", "pls", "plz", "raise",
+  "recommend", "rs", "rupee", "rupees", "safe", "sasta", "saste", "sasti", "se", "show",
+  "sirf", "snack", "snacks", "some", "something", "stuff", "suggest", "table", "tak",
+  "that", "the", "thing", "things", "this", "to", "today", "try", "under", "up", "upto",
+  "want", "wala", "wale", "wali", "we", "whatever", "with", "within", "without", "works",
+  "would", "yaar", "you", "your", "breakfast", "dinner", "food", "spicy", "mild", "non",
+  "veg", "jain", "egg", "eggetarian", "nonveg", "vegetarian", "teekha", "tikha", "tez",
+  "fiery", "hot", "healthy", "eat", "choices", "choice", "picks", "pick", "list", "meal",
+  "tonight", "quick", "fast", "affordable", "cheaper", "hearty", "filling", "protein",
+]);
+
+type MenuTextConstraints = {
+  maxPrice?: number;
+  minSpice?: number;
+  maxSpice?: number;
+  category?: "veg" | "egg" | "nonveg";
+  keywords: string[];
+};
+
+/**
+ * Parse budget/spice/category/keyword intent from the latest user text so the
+ * compact menu slice never truncates out the exact dish the user asked for
+ * (e.g. "Spicy veg under ₹400" on a profile-safe menu with 15+ dishes).
+ */
+function parseMenuTextConstraints(text: unknown): MenuTextConstraints {
+  const raw = typeof text === "string" ? text.trim() : "";
+  if (!raw) return { keywords: [] };
+  const lower = raw.toLowerCase();
+
+  let maxPrice: number | undefined;
+  const capPatterns = [
+    /(?:₹|\b(?:rs\.?|inr)\b)\s*([\d,]+)/i,
+    /\b([\d,]+)\s*(?:rs\.?|rupees?|inr)\b/i,
+    /\b(?:under|below|less\s+than|upto|up\s*to|within|max(?:imum)?|budget(?:\s+of)?|around|approx(?:imately)?|<=?|≤)\s*:?\s*(?:₹|rs\.?|inr)?\s*([\d,]+)(?!\s*(?:min|mins|minutes?|hrs?|hours?|km))\b/i,
+    /\b([\d,]+)\s*(?:ke\s+(?:andar|under)|or\s+less|se\s+kam)\b/i,
+  ];
+  for (const re of capPatterns) {
+    const match = lower.match(re);
+    if (!match) continue;
+    const n = Number(match[1].replace(/,/g, ""));
+    if (Number.isFinite(n) && n >= 10 && n <= 100_000) {
+      maxPrice = Math.round(n);
+      break;
+    }
+  }
+
+  let minSpice: number | undefined;
+  let maxSpice: number | undefined;
+  if (
+    /\b(?:not\s+spicy|mild|less\s+spicy|no\s+spice|non[-\s]?spicy|kam\s+teekha|halka)\b/i.test(
+      lower
+    )
+  ) {
+    maxSpice = 2;
+  } else {
+    const explicitSpice = lower.match(
+      /\bspice\s*level\s*(?:>=|at\s+least)?\s*([1-5])\b/i
+    );
+    if (explicitSpice) minSpice = Number(explicitSpice[1]);
+    else if (
+      /\b(?:spicy|teekha|tikha|tez|fiery|chilli(?:y)?|masaledar)\b/i.test(lower)
+    ) {
+      minSpice = 3;
+    }
+  }
+  const maxSpiceExplicit = lower.match(
+    /\b(?:max(?:imum)?|at\s+most|<=?|up\s+to)\s*spice(?:\s*level)?\s*([1-5])\b/i
+  );
+  if (maxSpiceExplicit) maxSpice = Number(maxSpiceExplicit[1]);
+
+  let category: MenuTextConstraints["category"];
+  if (
+    /\bnon[\s-]?veg(?:etarian)?\b|\bnonveg\b|\b(?:chicken|mutton|meat|beef|pork|fish|prawn|prawns|crab|lobster|seafood|keema|gosht)\b/i.test(
+      lower
+    )
+  ) {
+    category = "nonveg";
+  } else if (/\b(?:egg(?:s)?|anda|ande|eggetarian)\b/i.test(lower)) {
+    category = "egg";
+  } else if (/\b(?:veg(?:etarian)?|jain|shakahari)\b/i.test(lower)) {
+    category = "veg";
+  }
+
+  const keywordText = lower
+    .replace(/(?:₹|\b(?:rs\.?|inr)\b)\s*[\d,]+/gi, " ")
+    .replace(/\b[\d,]+\s*(?:rs\.?|rupees?|inr)\b/gi, " ")
+    .replace(
+      /\b(?:under|below|less\s+than|upto|up\s*to|within|max(?:imum)?|budget(?:\s+of)?|around|approx(?:imately)?|<=?|≤)\s*:?\s*(?:₹|rs\.?|inr)?\s*[\d,]+/gi,
+      " "
+    )
+    .replace(/\b[\d,]+\s*(?:ke\s+(?:andar|under)|or\s+less|se\s+kam)\b/gi, " ")
+    .replace(/\bspice\s*level\s*(?:>=|at\s+least)?\s*[1-5]\b/gi, " ")
+    .replace(/\b(?:max(?:imum)?|at\s+most|<=?|up\s+to)\s*spice(?:\s*level)?\s*[1-5]\b/gi, " ");
+  const keywords = Array.from(
+    new Set(
+      keywordText
+        .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter(
+          (t) =>
+            t.length >= 3 &&
+            !/^\d+$/.test(t) &&
+            !MENU_QUERY_FILLER_WORDS.has(t)
+        )
+    )
+  ).slice(0, 4);
+
+  return {
+    ...(maxPrice !== undefined ? { maxPrice } : {}),
+    ...(minSpice !== undefined ? { minSpice } : {}),
+    ...(maxSpice !== undefined ? { maxSpice } : {}),
+    ...(category ? { category } : {}),
+    keywords,
+  };
+}
+
 function compactGetMenu(obj: any, ctx: CompactContext): unknown {
   const dishes: any[] = Array.isArray(obj?.dishes) ? obj.dishes : [];
   const requestedDiet = ctx.args?.diet && ctx.args.diet !== "nonveg" ? ctx.args.diet : ctx.user.diet;
@@ -120,6 +250,7 @@ function compactGetMenu(obj: any, ctx: CompactContext): unknown {
   const allergenSafety = ctx.allergenSafety !== false;
   const cap = Math.min(12, Math.max(1, Number(ctx.args?.max_items) || MAX_MENU_DISHES));
   const explicitMatches = explicitDishMatches(dishes, ctx);
+  const textConstraints = parseMenuTextConstraints(ctx.latestUserText);
 
   const safe: any[] = [];
   const unsafeNamed: any[] = [];
@@ -152,10 +283,56 @@ function compactGetMenu(obj: any, ctx: CompactContext): unknown {
 
   // Keep dishes explicitly named by the user (or the prior-turn follow-up
   // hint) in the visible compact list so the model can never claim a listed
-  // dish is "not on the menu" just because the menu was truncated.
+  // dish is "not on the menu" just because the menu was truncated. Then
+  // prioritize dishes matching stated text constraints (budget/spice/category/
+  // keyword) BEFORE slicing so a valid match is never truncated out.
+  const hardConstraintMatch = (d: any): boolean => {
+    const price = Number(d?.price);
+    if (
+      textConstraints.maxPrice !== undefined &&
+      !(Number.isFinite(price) && price <= textConstraints.maxPrice)
+    ) {
+      return false;
+    }
+    const spice = Number(d?.spiceLevel ?? 0);
+    if (
+      textConstraints.minSpice !== undefined &&
+      !(Number.isFinite(spice) && spice >= textConstraints.minSpice)
+    ) {
+      return false;
+    }
+    if (
+      textConstraints.maxSpice !== undefined &&
+      !(Number.isFinite(spice) && spice <= textConstraints.maxSpice)
+    ) {
+      return false;
+    }
+    if (textConstraints.category && String(d?.vegType ?? "") !== textConstraints.category) {
+      return false;
+    }
+    return true;
+  };
+  const keywordMatch = (d: any): boolean => {
+    if (!textConstraints.keywords.length) return true;
+    const name = String(d?.name ?? "").toLowerCase();
+    return textConstraints.keywords.some((k) => name.includes(k));
+  };
+  const hardMatches = safe.filter(hardConstraintMatch);
+  const constraintMatches = textConstraints.keywords.length
+    ? hardMatches.filter(keywordMatch)
+    : hardMatches;
+  const prioritizedMatches =
+    constraintMatches.length > 0 || !textConstraints.keywords.length
+      ? constraintMatches
+      : hardMatches;
+  const importantIds = new Set<string>([
+    ...explicitMatches,
+    ...prioritizedMatches.map((d) => String(d.id)),
+  ]);
   const prioritizedSafe = [
     ...safe.filter((d) => explicitMatches.has(String(d.id))),
-    ...safe.filter((d) => !explicitMatches.has(String(d.id))),
+    ...prioritizedMatches.filter((d) => !explicitMatches.has(String(d.id))),
+    ...safe.filter((d) => !importantIds.has(String(d.id))),
   ];
   const restaurant = obj?.restaurant;
   const out: any = {
