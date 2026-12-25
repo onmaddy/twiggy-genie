@@ -63,6 +63,10 @@ export type FollowupPlan = {
   selectionMode: "named" | "top" | "pronoun" | null;
   /** Discovery/recommendation request against the active prior menu. */
   discovery: boolean;
+  /** True for "something else" / "different dish" / "other options" requests. */
+  alternative?: boolean;
+  /** Dishes already shown/added that alternative discovery should skip. */
+  excludeDishNames?: string[];
   requestedCategory: "nonveg" | "veg" | "egg" | null;
 };
 
@@ -98,6 +102,9 @@ const NUM_TOKEN = "(?:\\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|
 
 type MemoryEntry = { at: number; ctx: PriorMenuContext };
 const menuMemory = new Map<string, MemoryEntry>();
+type ShownEntry = { at: number; restaurantId: string; names: string[] };
+/** Dish names already presented to the user for the active restaurant. */
+const shownDishesMemory = new Map<string, ShownEntry>();
 
 function cleanLabel(value: unknown, maxChars = 80): string {
   if (typeof value !== "string") return "";
@@ -315,6 +322,52 @@ function pruneMemory(now: number) {
     if (!oldest) break;
     menuMemory.delete(oldest);
   }
+  for (const [key, entry] of shownDishesMemory) {
+    if (now - entry.at > MEMORY_TTL_MS) shownDishesMemory.delete(key);
+  }
+  while (shownDishesMemory.size > MAX_MEMORY_USERS) {
+    const oldest = shownDishesMemory.keys().next().value as string | undefined;
+    if (!oldest) break;
+    shownDishesMemory.delete(oldest);
+  }
+}
+
+/** Accumulate dish names already shown for the active restaurant (for "something else"). */
+export function rememberDiscoveryDishes(
+  userId: string,
+  restaurantId: unknown,
+  names: string[]
+): void {
+  const uid = String(userId ?? "").trim();
+  const rid = cleanLabel(restaurantId, 16).trim();
+  if (!uid || !RESTAURANT_ID_RE.test(rid)) return;
+  const now = Date.now();
+  pruneMemory(now);
+  const existing = shownDishesMemory.get(uid);
+  const prior =
+    existing && existing.restaurantId === rid ? existing.names : [];
+  const cleaned = sanitizeDishList(
+    names.filter((n): n is string => typeof n === "string")
+  );
+  const merged = dedupeNames([...prior, ...cleaned]).slice(-MAX_DISHES);
+  shownDishesMemory.delete(uid);
+  shownDishesMemory.set(uid, { at: now, restaurantId: rid, names: merged });
+}
+
+/** Previously shown dish names for this user/restaurant, if still fresh. */
+export function getRememberedDiscoveryDishes(
+  userId: string,
+  restaurantId: unknown
+): string[] {
+  const uid = String(userId ?? "").trim();
+  const rid = cleanLabel(restaurantId, 16).trim();
+  const entry = shownDishesMemory.get(uid);
+  if (!entry) return [];
+  if (Date.now() - entry.at > MEMORY_TTL_MS) {
+    shownDishesMemory.delete(uid);
+    return [];
+  }
+  return entry.restaurantId === rid ? [...entry.names] : [];
 }
 
 /** Remember the latest successful get_menu snapshot for this authenticated user/session. */
@@ -636,7 +689,7 @@ const DISCOVERY_OTHER_RE =
   /\b(?:restaurants?|places?|spots?|joints?|outlets?|cafes?|cuisines?)\b/i;
 
 const DISCOVERY_RE =
-  /\b(?:suggest|recommend(?:ations?)?|give\s+me\s+(?:some\s+)?(?:ideas?|options?|picks?)|what\s+(?:should|can|do)\s+i\s+(?:eat|order|have)|what(?:'s| is)\s+good|best\s+(?:dishes?|picks?|options?)|top\s+(?:dishes?|picks?|options?)|(?:some|any)\s+(?:good|nice|crazy|spicy|bold|teekha|non[-\s]?veg|veg|egg|light|safe)\s+(?:dishes?|options?|picks?|food)|crazy\s+(?:dishes?|food|options?|non[-\s]?veg)|kya\s+kha(?:u|un)|kuch\s+(?:suggest|batao|acha|teekha|crazy))\b/i;
+  /\b(?:suggest|recommend(?:ations?)?|show(?:\s+me)?(?:\s+some)?\s+(?:options?|choices?|dish(?:es)?|picks?|what\s+you\s+have)|give\s+me\s+(?:some\s+)?(?:ideas?|options?|picks?|choices?|dish(?:es)?)|list\s+(?:options?|choices?|dish(?:es)?)|what\s+(?:should|can|do|could)\s+i\s+(?:eat|order|have|get|try)|what(?:'s| is)\s+(?:good|available|safe|nice|on\s+the\s+menu)|what\s+do\s+you\s+(?:have|suggest|recommend)|what\s+are\s+(?:my|the)\s+options|best\s+(?:dish(?:es)?|picks?|options?)|top\s+(?:dish(?:es)?|picks?|options?)|(?:some|any)\s+(?:good|nice|crazy|spicy|bold|teekha|non[-\s]?veg|veg|egg|light|safe)\s+(?:dish(?:es)?|options?|picks?|food)|crazy\s+(?:dish(?:es)?|food|options?|non[-\s]?veg)|browse|explore|kya\s+kha(?:u|un)|kuch\s+(?:suggest|batao|acha|accha|teekha|crazy|dikhao)|mangwa\s+(?:de|do|dena)|options?\s+(?:dikhao|batao))\b/i;
 
 const STRONG_ADD_RE =
   /\b(?:add|order|bring|make\s+(?:it|that|this)|i'?ll\s+take|i'?ll\s+have|can\s+i\s+get|could\s+i\s+get|can\s+you\s+add|could\s+you\s+add)\b/i;
@@ -654,7 +707,7 @@ const FACT_INQUIRY_RE =
   /\b(?:how\s+much|price|cost|allerg\w*|contains?|ingredients?|jain|vegan|calories?|rating|compare|vs\.?|safe)\b/i;
 
 const PURE_BARE_CONFIRM_RE =
-  /^(?:yes+|yep|yeah|sure|ok(?:ay)?|fine|works|that works|sounds good|confirm(?:ed)?|go ahead|proceed|place it|place the order|do it|haan|ha|theek hai|thik hai|chalo|kar do)[.! ]*$/i;
+  /^(?:yes+|yep|yeah|yup|sure|ok(?:ay)?|fine|works|that works|sounds good|confirm(?:ed)?|go ahead|proceed|place it|place the order|do it|haan|ha|theek hai|thik hai|chalo|kar do)(?:\s+(?:please|pls|plz|thanks))?[.! ]*$/i;
 
 const PREVIEW_CUE_RE =
   /\b(?:preview|confirmation_id|shall i proceed|shall i place|ready to place|place (?:the |your )?order|confirm(?:ation)?|order total|grand total|itemized)\b/i;
@@ -794,6 +847,284 @@ const UNKNOWN_NAME_IGNORE = new Set([
   "seven", "eight", "nine", "ten", "couple", "dozen", "more", "extra",
   "please", "kindly", "quickly", "fast",
 ]);
+
+/* ------------------------------------------------------------------ */
+/* Discovery vs explicit dish selection classification                 */
+/* ------------------------------------------------------------------ */
+
+const ALTERNATIVE_DISH_RE = new RegExp(
+  [
+    "\\b(?:something|anything)\\s+(?:else|different|new|more)\\b",
+    "\\b(?:different|another|other|alternative|alternate|new)\\s+(?:dish|dishes|option|options|item|items|pick|picks|choice|choices|food|thing|things|one|ones)\\b",
+    "\\b(?:other|more|different|alternative|alternate)\\s+(?:options?|choices?|dishes?|picks?|items?|ones?)\\b",
+    "\\b(?:show|give|suggest|recommend|find|list|see|display)\\s+(?:me\\s+)?(?:a\\s+|an\\s+|some\\s+)?(?:more|other|something\\s+else|anything\\s+else|different|another|new)\\b",
+    "\\bwhat\\s+else\\b",
+    "\\bnot\\s+(?:this|that)\\s+(?:one|dish)\\b",
+    "\\b(?:kuch\\s+(?:aur|alag|different|naya)|koi\\s+(?:aur|alag|doosra|dusra)|(?:doosra|doosri|dusra|dusri|alag)\\s+(?:dish|option|kuch)|aur\\s+(?:options?|dishes?|kuch)|(?:kuch\\s+)?(?:aur|alag)\\s+(?:dikhao|batao|suggest\\s+karo))\\b",
+  ].join("|"),
+  "i"
+);
+
+const EXPLORE_BROWSE_RE = new RegExp(
+  [
+    "\\b(?:show|show\\s+me|give\\s+me|give|list|display|see|browse|explore|view|suggest|recommend|find|search|look\\s+for|tell\\s+me)\\b[^.!?]{0,40}\\b(?:options?|choices?|dish(?:es)?|food|menu|restaurants?|places?|ideas?|picks?|suggestions?|recommendations?|something|anything|what(?:'s|\\s+is)?\\s+(?:good|available|safe|nice))\\b",
+    "\\b(?:show\\s+me|show|give\\s+me|give)\\s+(?:the\\s+)?(?:options?|choices?|dish(?:es)?|menu|specials?|what\\s+you\\s+have|available\\s+options?)\\b",
+    "\\b(?:want|need|looking\\s+for)\\b[^.!?]{0,30}\\b(?:options?|choices?|suggestions?|ideas?|recommendations?|dish(?:es)?)\\b",
+    "\\b(?:what|which)\\s+(?:can|should|do|could|would)\\s+i\\s+(?:eat|order|have|get|try)\\b",
+    "\\bwhat(?:'s|\\s+is)\\s+(?:good|available|safe|nice|tasty|there|on\\s+(?:the\\s+)?menu)\\b",
+    "\\bwhat\\s+do\\s+you\\s+(?:have|suggest|recommend)\\b",
+    "\\bwhat\\s+are\\s+(?:my|the)\\s+options\\b",
+    "\\b(?:any|some)\\s+(?:options?|choices?|suggestions?|recommendations?|ideas?)\\b",
+    "\\b(?:something|anything)\\s+(?:nice|good|light|spicy|healthy|different|else|new|safe|veg|nonveg|non-veg|tast(?:y|ier)|filling|hearty|cheaper|cheap|affordable|healthier|healthful|quick|fast|lighter|mild|jain|egg|fresh|hot|protein[\\s-]?rich|more|better)\\b",
+    "\\b(?:whatever|anything)\\s+(?:they|you|is|looks|seems)\\b",
+    "\\bsurprise\\s+me\\b|\\bchef'?s\\s+choice\\b",
+    "\\b(?:i'?m|i\\s+am)\\s+(?:hungry|starving)\\b",
+    "\\b(?:kya\\s+kha(?:u|un|na|ye)|kuch\\s+(?:batao|suggest|acha|accha|dikhao|teekha|crazy|alag|aur)|options?\\s+(?:dikhao|batao|show)|mangwa\\s+(?:de|do|dena)|kuch\\s+mangwa|mujhe\\s+kuch\\s+(?:acha|accha|khana|khilao))\\b",
+    "\\b(?:browse|explore)\\s+(?:the\\s+)?(?:menu|options?|dish(?:es)?)\\b",
+    "\\b(?:show|open|view|see)\\s+(?:the\\s+)?menu\\b",
+  ].join("|"),
+  "i"
+);
+
+const FILTER_CONSTRAINT_RE =
+  /₹\s*\d|\b(?:under|below|less\s+than|within|max(?:imum)?|up\s+to|budget|around)\b[^.!?\n]{0,12}\d|\b\d+\s*(?:rupees?|rs\.?|inr)\b|\b(?:spicy|teekha|mild|veg(?:etarian)?|vegan|jain|non[\s-]?veg|egg(?:etarian)?|high\s+protein|light|healthy|dinner|lunch|breakfast|snack|dessert|meal|cuisine|allerg\w*|gluten|dairy|soy|peanut|nut|shellfish|sesame)\b/i;
+
+const STRONG_ACTION_VERB_RE =
+  /\b(?:add|put|include|order|select|choose|pick|take|get|bring|grab|mangwa(?:o|d|de|do|dena)?|mangao|mangwao|daal(?:o|do|de|dena)?|dal(?:o|do|de|dena)?|le\s+lo|lelo)\b/i;
+const SOFT_WANT_RE = /\b(?:want|would\s+like|need|chahiye|chaiye)\b/i;
+const TARGET_PRONOUN_RE =
+  /\b(?:add|put|include|order|select|choose|pick|take|get|bring|grab|mangwa\w*|mangao|mangwao|daal\w*|dal\w*)\s+(?:me\s+|us\s+)?(?:the\s+)?(?:it|that|this|these|those|them|one|same|both|all|wala|wali|wale|yeh|ye|isko|ise|inhe|unhe|wahi)\b|\bi'?ll\s+(?:take|have|order|get)\s+(?:the\s+)?(?:it|that|this|these|those|them|one|same|both|all)\b|\blet'?s\s+(?:add|order|get)\s+(?:the\s+)?(?:it|that|this|these|those|them|one|same|both|all)\b|\b(?:yeh|ye|ye\s+wala|ye\s+wali|isko|ise|inhe|unhe)\b[^.!?\n]{0,20}\b(?:order|add|mangwa\w*|daal\w*|dal\w*|le\s*lo|lelo|karo|kar\s*do)\b/i;
+const REORDER_RE =
+  /\b(?:order|get|reorder|repeat)\s+my\s+usual\b|\bmy\s+usual\b|\busual\s+order\b|\breorder\b|\bsame\s+as\s+(?:last|before|usual)\b|\bwahi(?:\s+order)?\b|\bphir\s+se\s+order\b/i;
+const QUANTITY_EDIT_RE =
+  /\b(?:make|set|change|update|increase|reduce|decrease)\s+(?:it|that|this|the\s+quantity|quantity|qty)\s*(?:to|=|:)?\s*(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\b|\b(?:quantity|qty)\s*(?:to|=|:)?\s*\d{1,2}\b|\b(?:one|two|three|four|five|\d{1,2})\s+more\b|\badd\s+(?:one|two|three|four|five|\d{1,2})\s+more\b|\b(?:x|×)\s*\d{1,2}\b|\b\d{1,2}\s*(?:x|×)\b/i;
+const SELECTION_RE =
+  /\b(?:go\s+with|i'?ll\s+(?:take|have)|let'?s\s+(?:go\s+with|take|order|add)|give\s+me|take|order|add)\b[^.!?]{0,40}\b(?:the\s+)?(?:first|second|third|fourth|fifth)\s+(?:one|option|dish|pick|item|safe\s+option)\b|\b(?:the\s+)?(?:first|second|third)\s+(?:one|option|dish|pick)\b|\boption\s*[1-5]\b|\bnumber\s*[1-5]\b/i;
+const FACT_QUESTION_RE =
+  /\?|\b(?:what|which|how|does|do|is|are|can\s+you\s+tell|tell\s+me|ingredients?|allerg\w*|calories?|price|cost|compare)\b/i;
+const INFO_QUESTION_RE =
+  /\b(?:how\s+(?:do|can|should|would)\s+i|how\s+to|where\s+(?:do|can)\s+i|is\s+it\s+possible(?:\s+to)?|do\s+you\s+(?:have|sell|deliver)|can\s+you\s+tell|tell\s+me\s+about|what\s+is|what'?s|which\s+is|compare)\b/i;
+const CART_EDIT_RE = /\b(?:remove|delete|swap|replace)\b/i;
+const VAGUE_PLACEHOLDER_RE = /\b(?:something|anything|whatever|some\s+options?|any\s+options?)\b/i;
+const DISCOVERY_VERB_RE =
+  /\b(?:recommend|suggest(?:ions?)?|show|list|find|search|browse|explore|display|see|tell|what|which|options?|choices?|ideas?|recommendations?)\b/i;
+
+/** Words that never identify a concrete dish in an add/order command. */
+const ORDER_TARGET_GENERIC_WORDS = new Set([
+  "a", "about", "accha", "acha", "add", "affordable", "aaj", "abhi", "alag",
+  "allergic", "allergies", "allergy", "all", "also", "am", "an", "and", "andar",
+  "another", "any", "anything", "approx", "approximately", "around", "arrive",
+  "arrives", "arriving", "avoid", "batao", "bhai", "bas", "below", "best",
+  "bhi", "bill", "bina", "bowl", "bowls", "breakfast", "bring", "bro", "browse",
+  "budget", "but", "buy", "cafe", "can", "cart", "chahiye", "chaiye", "cheap",
+  "chef", "choice", "choices", "choose", "co", "corner", "cost", "could",
+  "counter", "couple", "cuisine", "cuisines", "daal", "daalo", "dal", "dalo",
+  "dairy", "de", "dega", "degi", "deliver", "delivery", "dena", "denge", "dessert",
+  "desserts", "dikhao", "dijiye", "diner", "dish", "dishes", "display", "do",
+  "does", "dozen", "dost", "drop", "dusra", "doosra", "eat", "egg", "eggetarian",
+  "eggs", "ek", "everything", "explore", "extra", "fast", "find", "first",
+  "five", "food", "for", "four", "free", "fresh", "from", "gehun", "get", "give",
+  "gluten", "go", "good", "grab", "grand", "great", "have", "healthy", "heavy",
+  "here", "high", "home", "hot", "hotel", "hours", "house", "hub", "hum", "idea",
+  "ideas", "im", "in", "include", "inr", "intolerant", "is", "it", "its", "jain",
+  "jaldi", "joint", "junction", "just", "kaju", "ka", "kam", "kar", "karde",
+  "kardo", "karna", "ke", "khana", "khaana", "khilao", "ki", "kindly", "kitchen",
+  "ko", "koi", "kuch", "la", "lao", "le", "lelo", "less", "light", "like",
+  "list", "ll", "lo", "look", "main", "mai", "mat", "max", "maximum", "may",
+  "meal", "medium", "me", "mein", "menu", "mild", "minute", "minutes", "mins",
+  "moongfali", "more", "mujhe", "muje", "my", "na", "nahi", "nahin", "need",
+  "nice", "no", "non", "nonveg", "north", "not", "now", "nut", "nuts", "of",
+  "office", "on", "one", "only", "open", "option", "options", "or", "order",
+  "orders", "our", "outlet", "pe", "people", "person", "persons", "pick",
+  "picks", "piece", "pieces", "pick", "place", "plate", "plates", "please",
+  "pls", "plz", "plus", "point", "portion", "portions", "price", "priced",
+  "pcs", "put", "quick", "quickly", "recommend", "recommendation",
+  "recommendations", "recommended", "repeat", "restaurant", "restaurants",
+  "rupee", "rupees", "rs", "safe", "same", "sat", "saat", "saat",
+  "se", "see", "select", "serving", "servings", "sesame", "shellfish", "show",
+  "sirf", "snack", "snacks", "some", "something", "soy", "soya", "spice",
+  "spicy", "spot", "stuff", "suggest", "suggested", "suggestions", "surprise",
+  "take", "tasty", "teekha", "tell", "ten", "than", "that", "the", "their",
+  "them", "then", "there", "these", "they", "thing", "things", "third", "this",
+  "those", "three", "thoda", "thodi", "time", "to", "today", "toh", "tonight",
+  "too", "total", "tree", "try", "tum", "two", "under", "up", "us", "usual",
+  "veg", "vegan", "vegetarian", "very", "view", "wala", "wale", "wali", "want",
+  "we", "whatever", "what", "when", "where", "which", "with", "without", "would",
+  "x", "yaar", "ye", "yeh", "your", "you", "zyada", "chinese", "indian",
+  "italian", "mexican", "thai", "japanese", "korean", "continental", "south",
+  "street", "and", "the", "mangwa", "mangwao", "mangao", "mangwa", "dost",
+  "kya", "khaun", "khau", "kha", "bata", "batao", "lagta", "lagti", "hai",
+  "hain", "ho", "toh", "to", "bhi", "hi", "na", "mat", "sirf", "bas", "abhi",
+  "wala", "wali", "wale", "ko", "se", "mein", "me", "andar", "liye", "ek",
+  "do", "teen", "char", "paanch", "chhe", "saat", "aath", "nau", "das",
+  // Meal/constraint/query words that never name a concrete dish by themselves.
+  "lunch", "dinner", "brunch", "supper", "protein", "filling", "hearty",
+  "diet", "available", "nearby", "tiffin", "bite", "hungry", "starving",
+  "craving", "crave", "feeling", "feel", "rich", "carbs", "low", "sugar",
+  // Conversational confirmations/acknowledgements are never dish names.
+  "yes", "yep", "yeah", "yup", "sure", "ok", "okay", "fine", "works",
+  "confirm", "confirmed", "thanks", "thank", "thx", "done", "proceed",
+  "continue", "haan", "ha", "ji", "theek", "thik", "chalo", "please",
+  "pls", "plz",
+]);
+
+function normalizeActionText(value: unknown): string {
+  return String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function assistantOfferedAdd(prevAssistantMsg: string): boolean {
+  const p = String(prevAssistantMsg ?? "");
+  if (!p.trim()) return false;
+  // A bare "yes" may confirm a specific add offer (e.g. "Shall I add Paneer
+  // Tikka?"), but NEVER picks a dish from a broad "add any of these?" list,
+  // a generic "add something?" prompt, or an instruction like 'say "add
+  // <dish name>"'.
+  if (
+    /\badd\s+(?:any|one|some|a\s+few)\s+of\s+(?:these|them|those|the\s+(?:options?|picks?|dishes?))\b/i.test(
+      p
+    )
+  ) {
+    return false;
+  }
+  if (
+    /\badd\s+(?:something|anything|a\s+(?:dish|option|item|meal|pick)|some\s+(?:dishes|options|items))\b/i.test(
+      p
+    )
+  ) {
+    return false;
+  }
+  const offer =
+    /\b(?:want\s+me\s+to|shall\s+i|should\s+i|would\s+you\s+like\s+me\s+to|can\s+i|may\s+i)\s+add\s+(?:the\s+)?([^?.\n]{1,80})/i.exec(
+      p
+    );
+  if (offer) {
+    const obj = offer[1].trim().toLowerCase();
+    if (
+      /^(?:any|one|some|something|anything|a\s+(?:dish|option|item|meal|pick)|an\s+option|it\s+or|(?:the\s+)?(?:first|second|third|fourth|fifth)\s+(?:one|option|dish|pick))\b/.test(
+        obj
+      )
+    ) {
+      return false;
+    }
+    if (
+      /\b(?:any|one|some)\s+of\s+(?:these|them|those|the\s+(?:options?|picks?|dishes?))\b/.test(
+        obj
+      )
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return /\badd\s+(?:it|this|that|one)\s+to\s+(?:your|the)\s+cart\?/i.test(p);
+}
+
+function stripConstraintClauses(text: string): string {
+  return text
+    .replace(
+      /\b(?:no|without|avoid|allergic\s+to|allergy\s+to|free\s+from|bina|nahi|nahin|mat)\b(?:\s+[\p{L}]+){0,2}/giu,
+      " "
+    )
+    .replace(
+      /\b(?:whatever|anything)\s+(?:they|you|is|looks|seems)[^.!?]*\b(?:recommend\w*|suggest\w*|good|nice|best)\b/gi,
+      " "
+    )
+    .replace(/\bsurprise\s+me\b|\bchef'?s\s+choice\b/gi, " ");
+}
+
+function hasNamedDishTarget(text: string): boolean {
+  const cleaned = stripConstraintClauses(text);
+  const tokens = cleaned.match(/[\p{L}\p{N}]+/gu) ?? [];
+  return tokens.some((tok) => {
+    if (tok.length < 2 || /^\d+$/.test(tok)) return false;
+    return !ORDER_TARGET_GENERIC_WORDS.has(tok);
+  });
+}
+
+/** True for "something else" / "different dish" / "other options" requests. */
+export function isAlternativeDishRequest(text: unknown): boolean {
+  const t = normalizeActionText(text);
+  if (!t || t.length > 260) return false;
+  return ALTERNATIVE_DISH_RE.test(t);
+}
+
+/** True for request text that relies on placeholders ("something", "anything", "whatever"). */
+export function isVagueDiscoveryRequest(text: unknown): boolean {
+  const t = normalizeActionText(text);
+  if (!t || t.length > 320) return false;
+  return VAGUE_PLACEHOLDER_RE.test(t);
+}
+
+/** True for open-ended browse, recommend, or filter-only discovery queries. */
+export function isDiscoveryBrowseRequest(text: unknown): boolean {
+  const t = normalizeActionText(text);
+  if (!t || t.length > 320) return false;
+  return (
+    ALTERNATIVE_DISH_RE.test(t) ||
+    EXPLORE_BROWSE_RE.test(t) ||
+    FILTER_CONSTRAINT_RE.test(t)
+  );
+}
+
+/**
+ * True only when the user explicitly asks to add/select/order a concrete dish
+ * (or confirms an add offer / edits an existing quantity). Discovery, filter,
+ * browse, and "something else" queries return false so they stay read-only.
+ */
+export function hasExplicitDishAction(
+  text: unknown,
+  prevAssistantMsg = ""
+): boolean {
+  const t = normalizeActionText(text);
+  if (!t || t.length > 400) return false;
+  if (isAlternativeDishRequest(t)) return false;
+  if (REORDER_RE.test(t)) return true;
+  if (QUANTITY_EDIT_RE.test(t)) return true;
+  if (CART_EDIT_RE.test(t)) return true;
+  if (SELECTION_RE.test(t)) return true;
+  if (PURE_BARE_CONFIRM_RE.test(t)) return assistantOfferedAdd(prevAssistantMsg);
+
+  if (/\b(?:order|get|take|buy)\s+(?:from|at)\b/i.test(t)) return false;
+  if (VAGUE_PLACEHOLDER_RE.test(t)) return false;
+  if (INFO_QUESTION_RE.test(t)) return false;
+  if (
+    /\b(?:whatever|anything)\s+(?:they|you|is|looks|seems)\b|\bsurprise\s+me\b|\bchef'?s\s+choice\b/i.test(
+      t
+    )
+  ) {
+    return false;
+  }
+
+  const strongVerb =
+    STRONG_ACTION_VERB_RE.test(t) ||
+    /\bi'?ll\s+(?:take|have|order|get)\b|\blet'?s\s+(?:add|order|get)\b|\bcan\s+(?:i|you)\s+(?:get|add|order)\b/i.test(
+      t
+    );
+  const softWant = SOFT_WANT_RE.test(t);
+  const browse = isDiscoveryBrowseRequest(t);
+  const explore = EXPLORE_BROWSE_RE.test(t);
+  const pronounTarget = TARGET_PRONOUN_RE.test(t);
+  const namedTarget = hasNamedDishTarget(t);
+  const factQuestion = FACT_QUESTION_RE.test(t);
+
+  if (strongVerb) {
+    if (browse && !pronounTarget && !namedTarget) return false;
+    return pronounTarget || namedTarget;
+  }
+  if (softWant) {
+    if (factQuestion) return false;
+    if (!pronounTarget && (explore || DISCOVERY_VERB_RE.test(t) || !namedTarget)) {
+      return false;
+    }
+    return true;
+  }
+  // Exact dish selection without an explicit verb ("chicken biryani for two",
+  // "egg fried rice please") is allowed only when it names a concrete dish and
+  // is not open-ended browse/recommendation/question wording.
+  if (namedTarget && !explore && !factQuestion && !DISCOVERY_VERB_RE.test(t)) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Extract dish-like segments the user explicitly named that did NOT match any
@@ -947,22 +1278,31 @@ export function resolveFollowupPlan(
   const asksFact =
     FACT_INQUIRY_RE.test(plain) &&
     (/\?/.test(plain) || /\b(?:is|are|does|do|what|which|how|tell|compare)\b/i.test(plain));
+  const alternativeCue = isAlternativeDishRequest(plain);
+  const hardSearchFilter =
+    /₹\s*\d|\b(?:under|below|less\s+than|within|max(?:imum)?|up\s+to|budget|around)\b[^.!?\n]{0,12}\d|\b\d+\s*(?:rupees?|rs\.?|inr)\b|\b\d+\s*(?:min|mins|minutes)\b|\b(?:no|without|allergic\s+to|allergy\s+to|avoid)\b/i.test(
+      plain
+    );
   const discoveryCue = DISCOVERY_RE.test(plain);
+  const explicitDishAction = hasExplicitDishAction(plain, prevAssistantMsg);
+  const browseOnly =
+    !userMentions.length &&
+    !implicit.matched &&
+    !pronounOrder &&
+    (alternativeCue || discoveryCue || isDiscoveryBrowseRequest(plain)) &&
+    !explicitDishAction;
   const unknownNamedTargets =
-    strongAdd && !implicit.matched && !pronounOrder && !asksFact
+    strongAdd && !implicit.matched && !pronounOrder && !asksFact && !alternativeCue && !browseOnly
       ? extractUnknownDishNames(plain, userMentionMatches)
       : [];
   const unknownOnly =
     !userMentions.length && !implicit.matched && !pronounOrder && unknownNamedTargets.length > 0;
 
-  // Discovery/recommendation request against the active prior menu.
-  if (
-    !userMentions.length &&
-    !implicit.matched &&
-    !pronounOrder &&
-    discoveryCue &&
-    !DISCOVERY_OTHER_RE.test(plain)
-  ) {
+  // "order something else" / "something else" / "different dish" / "other
+  // options" are discovery/alternative-menu requests — NEVER literal dish
+  // names. Exclude dishes already shown or added so the reply offers genuinely
+  // different safe options from the active menu.
+  if (alternativeCue && !explicitDishAction) {
     return {
       context: ctx,
       ...emptyTargetFields,
@@ -972,9 +1312,43 @@ export function resolveFollowupPlan(
       matchedDishes: [],
       selectionMode: "top",
       discovery: true,
+      alternative: true,
+      excludeDishNames: dedupeNames([
+        ...recommendedNames,
+        ...assistantMentions,
+        ...userMentions,
+        ...getRememberedDiscoveryDishes(targetUserId, ctx.restaurantId),
+      ]),
       requestedCategory: category,
     };
   }
+
+  // Discovery/recommendation request against the active prior menu. Read-only:
+  // never adds to cart. Budget/ETA/allergen-filtered searches go to the normal
+  // read-only search path so the backend parses those constraints instead of
+  // silently ignoring them.
+  if (browseOnly) {
+    if (hardSearchFilter || DISCOVERY_OTHER_RE.test(plain)) return null;
+    return {
+      context: ctx,
+      ...emptyTargetFields,
+      wantsAdd: false,
+      isInquiry: true,
+      asksOtherRestaurant: false,
+      matchedDishes: [],
+      selectionMode: "top",
+      discovery: true,
+      alternative: false,
+      excludeDishNames: [],
+      requestedCategory: category,
+    };
+  }
+
+  // Placeholder wording ("order something with paneer", "add anything tasty")
+  // is never a concrete named dish: route it to read-only discovery/search
+  // instead of letting unknown-dish extraction turn "something paneer" into a
+  // cart target.
+  if (VAGUE_PLACEHOLDER_RE.test(plain)) return null;
 
   const hasAddIntent =
     strongAdd || pronounOrder || confirmAction || Boolean(qtyInfo) || implicit.matched;
@@ -1098,6 +1472,8 @@ export function resolveFollowupPlan(
     matchedDishes: targets,
     selectionMode,
     discovery: false,
+    alternative: false,
+    excludeDishNames: [],
     requestedCategory: category,
   };
 }
@@ -1129,11 +1505,17 @@ export function priorMenuPromptBlock(ctx: PriorMenuContext, plan?: FollowupPlan 
         plan.matchedDishSafe === false ? " (UNSAFE for the user's profile)" : ""
       }.`
     : "";
+  const alternativeNote = plan?.alternative
+    ? `\nThis is an alternative discovery request ("something else"/"different dish"/"other options"). Present different safe dishes from this menu and skip dishes already shown${
+        plan.excludeDishNames?.length ? ` (${plan.excludeDishNames.join(", ")})` : ""
+      } or already in the cart. Do NOT call add_to_cart on this turn.`
+    : "";
   return `[PRIOR_TURN_MENU_CONTEXT]
 The user's latest message follows up on the menu from ${name}(restaurantId: ${ctx.restaurantId}) shown in your immediately previous turn.${matched}
 Cached dishes from that get_menu result (these dishes existed on the menu; NEVER say a listed dish is "not on the menu"): ${summary || "call get_menu to verify"}.
 Rules:
 - Call get_menu with restaurantId "${ctx.restaurantId}" FIRST. Do NOT call search_restaurants or switch to another restaurant; the active menu is locked unless the user explicitly asked for another restaurant/place.
+- Discovery/browse/alternative requests are read-only: present different safe options and ask which to add; NEVER call add_to_cart unless the user explicitly asks to add/select/order a specific dish or confirms one you presented.
 - Use the exact dishId from this turn's get_menu result for any add_to_cart or quantity change.
-- If the matched dish is unsafe for diet/allergens, state the exact guardrail reason, keep the cart unchanged, and offer only safe dishes from this menu.`;
+- If the matched dish is unsafe for diet/allergens, state the exact guardrail reason, keep the cart unchanged, and offer only safe dishes from this menu.${alternativeNote}`;
 }

@@ -16,10 +16,15 @@ import {
 import { compactOlderToolResults } from "@/lib/agent/compact";
 import {
   contextHasDishName,
+  extractDishNamesFromText,
   extractMenuContext,
   findDishInMenu,
+  hasExplicitDishAction,
+  isDiscoveryBrowseRequest,
+  isVagueDiscoveryRequest,
   priorMenuPromptBlock,
   rankMenuDishesForRequest,
+  rememberDiscoveryDishes,
   rememberMenuContext,
   resolveFollowupPlan,
   type FollowupDishTarget,
@@ -28,6 +33,7 @@ import {
   type PriorMenuDish,
 } from "@/lib/agent/followup";
 import { executeBoundTool, TOOL_NAMES, summarizeArgs, type ToolName } from "@/lib/agent/tools";
+import { getCartPayload } from "@/lib/commerce/cartView";
 import {
   getLatestOrderForUser,
   getOrderByShortIdForUser,
@@ -597,6 +603,8 @@ export async function POST(req: Request) {
         const restaurantId = plan.context.restaurantId;
 
         // Discovery/recommendation request against the active prior menu.
+        // Read-only: NEVER calls add_to_cart; "something else"/"different dish"
+        // requests skip dishes already shown in the last reply or in the cart.
         if (plan.discovery) {
           const menuCall = await executeBoundTool(
             user,
@@ -616,10 +624,43 @@ export async function POST(req: Request) {
           if (freshCtx) rememberMenuContext(user.id, freshCtx);
           const ctxForDiscovery = freshCtx ?? plan.context;
           const rawResult = menuCall.rawResult ?? menuCall.resultText;
-          const safeRanked = rankMenuDishesForRequest(
+          const allSafeRanked = rankMenuDishesForRequest(
             ctxForDiscovery.dishes,
             latestUserText
           );
+          // Variant-preserving key so "Dabeli (Large)" and "Dabeli (Regular)"
+          // count as distinct menu items when suggesting alternatives.
+          const normalizeDishKey = (value: string) =>
+            value
+              .toLowerCase()
+              .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+              .replace(/\s+/g, " ")
+              .trim();
+          const excludedIds = new Set<string>();
+          const excludedKeys = new Set<string>();
+          if (plan.alternative) {
+            for (const name of plan.excludeDishNames ?? []) {
+              const key = normalizeDishKey(name);
+              if (key) excludedKeys.add(key);
+            }
+            try {
+              const cartPayload = await getCartPayload(user);
+              for (const item of cartPayload.items ?? []) {
+                if (item.dishId) excludedIds.add(item.dishId);
+                const key = normalizeDishKey(item.name ?? "");
+                if (key) excludedKeys.add(key);
+              }
+            } catch {
+              // Cart lookup is best-effort; exclusions still use shown dishes.
+            }
+          }
+          const safeRanked = plan.alternative
+            ? allSafeRanked.filter(
+                (d) =>
+                  !excludedIds.has(d.id) &&
+                  !excludedKeys.has(normalizeDishKey(d.name))
+              )
+            : allSafeRanked;
           // If the user asked for a category and no fresh dish data supports a
           // specific veg type, fall back to the cached context's category tag.
           const category = plan.requestedCategory;
@@ -644,6 +685,17 @@ export async function POST(req: Request) {
             ...menuCall.trace,
             ...traceExtrasFor(ctxForDiscovery, rawResult, orderedDishes),
           });
+          if (plan.alternative && !primary.length) {
+            return `I've already shown or added all the safe ${
+              category === "nonveg"
+                ? "non-veg "
+                : category === "egg"
+                ? "egg "
+                : category === "veg"
+                ? "veg "
+                : ""
+            }dishes at ${restaurantName} that fit your profile. Want me to check another restaurant instead? Your cart was not changed.`;
+          }
           const categoryLabel =
             category === "nonveg"
               ? "non-veg"
@@ -657,6 +709,11 @@ export async function POST(req: Request) {
             if (!alt.length) {
               return `I couldn't find any ${categoryLabel} dishes safe for your profile at ${restaurantName}. Your cart was not changed.`;
             }
+            rememberDiscoveryDishes(
+              user.id,
+              restaurantId,
+              alt.map((d) => d.name)
+            );
             return `I couldn't find any ${categoryLabel} dishes at ${restaurantName} that are safe for your diet and allergens. Safe options from this menu:\n${alt
               .map(formatDishBullet)
               .join("\n")}\n\nYour cart was not changed.`;
@@ -664,10 +721,17 @@ export async function POST(req: Request) {
           if (!primary.length) {
             return `I couldn't find any safe dishes at ${restaurantName} for your profile. Your cart was not changed.`;
           }
+          rememberDiscoveryDishes(
+            user.id,
+            restaurantId,
+            [...primary, ...sides].map((d) => d.name)
+          );
           const lines: string[] = [];
           lines.push(
             categoryLabel
-              ? `Here are ${categoryLabel} picks from ${restaurantName} that are safe for your profile:`
+              ? `Here are ${plan.alternative ? "other " : ""}${categoryLabel} picks from ${restaurantName} that are safe for your profile:`
+              : plan.alternative
+              ? `Here are other safe options from ${restaurantName}:`
               : `Here are safe picks from ${restaurantName}:`
           );
           lines.push(...primary.map(formatDishBullet));
@@ -1250,6 +1314,27 @@ export async function POST(req: Request) {
         let lastSearchKey: string | null = null;
         let contextDirty = false;
         let committedPlacedOrder: Record<string, any> | null = null;
+        let activeMenuCtxForTurn: PriorMenuContext | null = priorMenuContext;
+        const recordShownInReply = (text: string) => {
+          const ctx = activeMenuCtxForTurn;
+          if (!ctx || !text.trim()) return;
+          const mentioned = extractDishNamesFromText(ctx.dishNames, text);
+          if (mentioned.length) {
+            rememberDiscoveryDishes(user.id, ctx.restaurantId, mentioned);
+          }
+        };
+
+        // Discovery/browse/filter turns are read-only. add_to_cart is only
+        // allowed when the latest user message explicitly asks to add/select/
+        // order a concrete dish (or confirms an add offer) — never on generic
+        // browse/filter queries or "something else" alternative requests.
+        const explicitDishAction = hasExplicitDishAction(latestUserText, prevAssistantMsg);
+        const discoveryBrowseTurn =
+          (isDiscoveryBrowseRequest(latestUserText) ||
+            isVagueDiscoveryRequest(latestUserText)) &&
+          !explicitDishAction;
+        const canAddToCart =
+          explicitDishAction || Boolean(followupPlan?.wantsAdd);
 
         for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
           // Refresh trusted cart/history context only after a state-changing tool
@@ -1289,6 +1374,7 @@ export async function POST(req: Request) {
             }
             if (roundText.trim()) {
               emittedVisibleText = true;
+              recordShownInReply(roundText);
               sendText(roundText.trim());
               break;
             }
@@ -1322,6 +1408,32 @@ export async function POST(req: Request) {
                 durationMs: 0,
               });
               toolMessages.push({ role: "tool", toolCallId: call.id, name: call.name, content: text });
+              continue;
+            }
+
+            // Backend-enforced discovery firewall: search/browse/filter turns
+            // may run read-only discovery/menu tools only. Never execute
+            // add_to_cart without an explicit dish add/select/order request,
+            // and never preview/place an existing cart on a discovery turn.
+            const blockedDiscoveryAction =
+              (name === "add_to_cart" && !canAddToCart) ||
+              (discoveryBrowseTurn &&
+                (name === "preview_order" || name === "place_order"));
+            if (blockedDiscoveryAction) {
+              const rejection = guardrailRejection(
+                "DISCOVERY_READ_ONLY",
+                name === "add_to_cart"
+                  ? "This is a discovery/browse turn. Do NOT call add_to_cart unless the user explicitly asks to add, select, or order a specific dish or confirms a dish you presented. Present the verified safe options and ask which one they would like to add."
+                  : "Discovery/browse requests are read-only. Do not call preview_order or place_order on this turn; only run search_restaurants, get_menu, or view_cart and present options."
+              );
+              toolMessages.push({
+                role: "tool",
+                toolCallId: call.id,
+                name: call.name,
+                content: rejection.content[0].text,
+              });
+              // Intentionally emit no tool_trace for a blocked discovery
+              // mutation so the turn only exposes read-only discovery tools.
               continue;
             }
 
@@ -1563,7 +1675,10 @@ export async function POST(req: Request) {
                   rawArgs.restaurantId,
                   rawResult ?? resultText
                 );
-                if (menuContextForTurn) rememberMenuContext(user.id, menuContextForTurn);
+                if (menuContextForTurn) {
+                  activeMenuCtxForTurn = menuContextForTurn;
+                  rememberMenuContext(user.id, menuContextForTurn);
+                }
                 try {
                   const parsed = JSON.parse(resultText);
                   const list = Array.isArray(parsed?.safe_dishes)
@@ -1720,6 +1835,7 @@ export async function POST(req: Request) {
             console.warn("[agent-provider] final synthesis turn failed:", err instanceof Error ? err.message : "unknown");
           }
           if (synthesisText.trim() && !hasPhantomClaim(synthesisText, successes)) {
+            recordShownInReply(synthesisText);
             sendText(synthesisText);
             emittedVisibleText = true;
           }
