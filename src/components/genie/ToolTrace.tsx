@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { CheckCircle2, ChevronDown, ChevronRight, Minus, Plus, ShieldAlert } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronRight, Loader2, Minus, Plus, ShieldAlert } from "lucide-react";
 import { Button, Pill } from "@/components/ui/primitives";
 import { DishThumb } from "./DishThumb";
 import { cn, compactDuration, formatEta, inr } from "@/lib/utils";
@@ -199,13 +199,13 @@ type CartMutationOutcome = { ok: boolean; error?: string };
 /** Compact visual pairing card (accompaniment suggestion, no cart mutation). */
 export function PairingCard({ dish }: { dish: DishRecommendation }) {
   return (
-    <article className="flex min-w-0 items-center gap-2.5 rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-2">
-      <div className="w-[80px] shrink-0 sm:w-[88px]">
+    <article className="flex min-w-0 items-center gap-2.5 rounded-[var(--radius-card)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-2.5 shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition-[border-color,box-shadow] duration-150 ease-out hover:border-[var(--color-border-strong)] hover:shadow-[0_8px_20px_-16px_rgba(28,25,23,0.35)] motion-reduce:transition-none">
+      <div className="w-[76px] shrink-0 sm:w-[86px]">
         <DishThumb
           name={dish.name}
           className="aspect-[4/3] w-full border border-[var(--color-border-subtle)]"
           iconSize={16}
-          rounded="rounded-[8px]"
+          rounded="rounded-[9px]"
           showCaption
         />
       </div>
@@ -213,7 +213,7 @@ export function PairingCard({ dish }: { dish: DishRecommendation }) {
         <p className="line-clamp-2 text-xs font-semibold leading-snug text-[var(--color-text-primary)]">
           {dish.name}
         </p>
-        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
           {dish.vegType && (
             <FssaiMark vegType={dish.vegType} jainFriendly={Boolean(dish.jainFriendly)} />
           )}
@@ -278,11 +278,12 @@ export function DishRecommendationCard({
   }
 
   return (
-    <article className="flex items-start gap-3 rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-2.5 transition-[transform,border-color,box-shadow] duration-150 ease-out hover:-translate-y-px hover:border-[var(--color-border-strong)] hover:shadow-[0_4px_14px_-8px_rgba(28,25,23,0.22)] motion-reduce:transition-none motion-reduce:hover:translate-y-0">
-      <div className="w-[100px] shrink-0 sm:w-[116px]">
+    <article className="flex min-w-0 items-start gap-3 rounded-[var(--radius-card)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-2.5 shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition-[transform,border-color,box-shadow] duration-150 ease-out hover:-translate-y-px hover:border-[var(--color-border-strong)] hover:shadow-[0_10px_24px_-16px_rgba(28,25,23,0.35)] motion-reduce:transition-none motion-reduce:hover:translate-y-0 sm:p-3">
+      <div className="w-[96px] shrink-0 sm:w-[116px]">
         <DishThumb
           name={dish.name}
           className="aspect-[4/3] w-full border border-[var(--color-border-subtle)]"
+          rounded="rounded-[10px]"
           iconSize={22}
           showCaption
         />
@@ -290,10 +291,10 @@ export function DishRecommendationCard({
       <div className="min-w-0 flex-1">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
-            <p className="truncate text-sm font-semibold leading-snug text-[var(--color-text-primary)]">
+            <p className="line-clamp-2 text-sm font-semibold leading-snug text-[var(--color-text-primary)]">
               {dish.name}
             </p>
-            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
               {dish.vegType && (
                 <FssaiMark
                   vegType={dish.vegType}
@@ -311,12 +312,12 @@ export function DishRecommendationCard({
             </div>
           </div>
           {dish.price != null && (
-            <span className="shrink-0 font-mono text-sm font-semibold tabular-nums text-[var(--color-text-primary)]">
+            <span className="shrink-0 rounded-[8px] border border-[var(--color-border-subtle)] bg-[var(--color-bg-accent-tint)] px-2 py-1 font-mono text-sm font-bold leading-none tabular-nums text-[var(--color-brand-text)]">
               {inr(dish.price)}
             </span>
           )}
         </div>
-        <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
+        <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[11px]">
           {spice > 0 && (
             <span
               className="inline-flex items-center gap-1"
@@ -342,12 +343,12 @@ export function DishRecommendationCard({
             </span>
           )}
           {dish.etaMinutes != null && dish.etaMinutes > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2 py-0.5 font-mono tabular-nums text-[var(--color-text-secondary)]">
+            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-2 py-0.5 font-mono tabular-nums text-[var(--color-text-secondary)]">
               ETA {formatEta(dish.etaMinutes)}
             </span>
           )}
           {cartQuantity > 0 ? (
-            <div className="ml-auto inline-flex items-center gap-2">
+            <div className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] p-1">
               <button
                 type="button"
                 onClick={() =>
@@ -363,9 +364,13 @@ export function DishRecommendationCard({
                     ? `Decrease ${dish.name} quantity`
                     : `Remove ${dish.name} from cart`
                 }
-                className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
+                className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-border-strong)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
               >
-                <Minus size={13} aria-hidden="true" />
+                {busy ? (
+                  <Loader2 size={13} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                ) : (
+                  <Minus size={13} aria-hidden="true" />
+                )}
               </button>
               <span
                 className="min-w-[1.25rem] text-center font-mono text-xs font-semibold tabular-nums text-[var(--color-text-primary)]"
@@ -385,17 +390,21 @@ export function DishRecommendationCard({
                 }
                 disabled={disabled || busy}
                 aria-label={`Increase ${dish.name} quantity`}
-                className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
+                className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-border-strong)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
               >
-                <Plus size={13} aria-hidden="true" />
+                {busy ? (
+                  <Loader2 size={13} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                ) : (
+                  <Plus size={13} aria-hidden="true" />
+                )}
               </button>
             </div>
           ) : (
             <Button
               type="button"
               size="sm"
-              variant="outline"
-              className="ml-auto border-[var(--color-brand-primary)]/30 bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-text)] hover:bg-[var(--color-bg-accent-tint)]/70"
+              variant="primary"
+              className="ml-auto rounded-full px-3.5 shadow-[0_8px_18px_-12px_rgba(204,61,0,0.8)]"
               onClick={() =>
                 void mutate(() =>
                   onAddDish
@@ -406,7 +415,11 @@ export function DishRecommendationCard({
               disabled={disabled || busy}
               aria-label={`Add ${dish.name} to cart`}
             >
-              <Plus size={13} aria-hidden="true" />
+              {busy ? (
+                <Loader2 size={13} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              ) : (
+                <Plus size={13} aria-hidden="true" />
+              )}
               {busy ? "Adding…" : "Add"}
             </Button>
           )}

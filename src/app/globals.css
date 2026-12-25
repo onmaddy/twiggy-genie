@@ -45,6 +45,7 @@ body {
   background-color: var(--color-bg-canvas);
   color: var(--color-text-primary);
   font-family: var(--font-sans);
+  min-height: 100vh;
 }
 
 @keyframes fadeIn {
@@ -53,6 +54,17 @@ body {
   }
   to {
     opacity: 1;
+  }
+}
+
+@keyframes riseIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
   }
 }
 
@@ -90,9 +102,14 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .cart-bump,
-  .status-pulse {
+  .status-pulse,
+  .rise-in {
     animation: none;
   }
+}
+
+.rise-in {
+  animation: riseIn 220ms cubic-bezier(0.22, 0.7, 0.3, 1) both;
 }
 
 html {
@@ -102,4 +119,32 @@ html {
 ::selection {
   background-color: var(--color-bg-accent-tint);
   color: var(--color-text-primary);
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.thin-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border-strong) transparent;
+}
+
+.thin-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.thin-scrollbar::-webkit-scrollbar-thumb {
+  background-color: var(--color-border-strong);
+  border-radius: 9999px;
+}
+
+.thin-scrollbar::-webkit-scrollbar-track {
+  background-color: transparent;
 }

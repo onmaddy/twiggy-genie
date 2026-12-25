@@ -2,14 +2,18 @@
 
 import * as React from "react";
 import {
+  ChevronRight,
   Clock,
   Code2,
   Flame,
+  IndianRupee,
+  Leaf,
   Mic,
   MicOff,
   RotateCcw,
   Send,
   ShieldCheck,
+  Soup,
   Sparkles,
   Square,
   UtensilsCrossed,
@@ -265,6 +269,42 @@ function recoveryPromptsForText(text: string): string[] {
 }
 
 const RECOVERY_LABELS = ["Safe options", "Another cuisine", "Other restaurants"];
+
+/** Appetite-triggering launcher chips backed by local dish photos. */
+const CRAVING_CHIPS = [
+  { label: "Spicy Veg", prompt: "Spicy veg under ₹400", img: "/images/dishes/chilli-paneer.jpg" },
+  { label: "Non-Veg Picks", prompt: "Top non-veg picks", img: "/images/dishes/butter-chicken.jpg" },
+  { label: "Jain Friendly", prompt: "Jain friendly meal ideas", img: "/images/dishes/veg-thali.jpg" },
+  { label: "Under ₹300", prompt: "Dinner under ₹300", img: "/images/dishes/masala-dosa.jpg" },
+  { label: "Biryani", prompt: "Biryani recommendations", img: "/images/dishes/hyderabadi-chicken-biryani.jpg" },
+] as const;
+
+const STARTER_CARDS = [
+  {
+    title: "Spicy veg under ₹400",
+    subtitle: "Teekha veg-only picks that stay inside your budget",
+    prompt: "Spicy veg under ₹400",
+    Icon: Flame,
+  },
+  {
+    title: "Light Jain lunch",
+    subtitle: "Jain-safe, gentle and quick to arrive",
+    prompt: "Light Jain lunch",
+    Icon: Leaf,
+  },
+  {
+    title: "Order my usual",
+    subtitle: "Reorder safe favourites from your history",
+    prompt: "Order my usual",
+    Icon: RotateCcw,
+  },
+  {
+    title: "Weather-based picks",
+    subtitle: "Something warm for today's IST weather",
+    prompt: "Is weather ke liye kuch suggest karo",
+    Icon: Soup,
+  },
+] as const;
 
 /** Extract prior-turn menu context from the last completed assistant traces. */
 function buildPriorTurnHint(list: ChatMessage[]): PriorTurnHint | undefined {
@@ -1015,19 +1055,24 @@ export const ChatPanel = React.forwardRef<
 
   return (
     <Card
-      className="flex h-full min-h-[520px] flex-col overflow-hidden shadow-[0_1px_2px_rgba(28,25,23,0.04),0_18px_44px_-32px_rgba(28,25,23,0.28)]"
+      className="flex h-full min-h-[520px] flex-col overflow-hidden border-[var(--color-border-subtle)] shadow-[0_1px_2px_rgba(28,25,23,0.04),0_18px_44px_-32px_rgba(28,25,23,0.28)]"
       aria-busy={streaming}
     >
-      <div className="flex items-center gap-2.5 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-5 py-3">
+      <div className="flex items-center gap-2.5 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3 sm:px-5">
         <span
-          className="flex h-7 w-7 items-center justify-center rounded-[9px] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)]"
+          className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)]"
           aria-hidden="true"
         >
-          <Sparkles size={14} />
+          <Sparkles size={15} />
         </span>
-        <span className="font-display text-sm font-semibold tracking-tight text-[var(--color-text-primary)]">
-          Genie
-        </span>
+        <div className="min-w-0">
+          <p className="font-display text-sm font-semibold leading-tight tracking-tight text-[var(--color-text-primary)]">
+            Genie
+          </p>
+          <p className="hidden text-[10px] leading-tight text-[var(--color-text-muted)] sm:block">
+            Safe food concierge
+          </p>
+        </div>
         <div className="ml-auto flex min-w-0 items-center gap-2">
           <button
             type="button"
@@ -1035,7 +1080,7 @@ export const ChatPanel = React.forwardRef<
             aria-pressed={showTraces}
             aria-label="Toggle developer traces"
             title="Developer Traces"
-            className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] ${
+            className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] max-md:h-11 max-md:px-2.5 ${
               showTraces
                 ? "border-[var(--color-border-strong)] bg-[var(--color-bg-subtle)] text-[var(--color-text-primary)]"
                 : "border-transparent text-[var(--color-text-muted)] hover:border-[var(--color-border-subtle)] hover:bg-[var(--color-bg-subtle)] hover:text-[var(--color-text-secondary)]"
@@ -1071,48 +1116,110 @@ export const ChatPanel = React.forwardRef<
       </div>
 
       <div
-        className="flex-1 space-y-5 overflow-y-auto bg-[var(--color-bg-surface)] px-4 py-5 sm:px-5"
+        className="thin-scrollbar flex-1 space-y-5 overflow-y-auto bg-[var(--color-bg-surface)] px-4 py-5 sm:px-5"
         onScroll={handleScroll}
       >
         {messages.length === 0 ? (
-          <div className="mx-auto max-w-[640px] pt-6 sm:pt-8">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-veg-tint)] bg-[var(--color-veg-tint)] px-2.5 py-1 text-[11px] font-semibold text-[var(--color-veg-green)]">
-              <ShieldCheck size={12} aria-hidden="true" />
-              Safe by default
-            </span>
-            <h2 className="mt-3 font-display text-2xl font-semibold tracking-tight text-[var(--color-text-primary)] sm:text-[28px]">
-              What are you craving?
-            </h2>
-            <p className="mt-2 max-w-[52ch] text-sm leading-relaxed text-[var(--color-text-secondary)]">
-              Tell me a cuisine, dish, spice level, budget, or ETA. I check your diet and allergens
-              on every item. (Hinglish bhi chalega.)
-            </p>
-            <div className="mt-5 flex flex-wrap gap-2">
-              {["Spicy veg under ₹400", "Light Jain lunch", "Order my usual", "Is weather ke liye kuch suggest karo"].map((s) => (
-                <Button
-                  key={s}
-                  variant="outline"
-                  size="sm"
-                  className="bg-[var(--color-bg-surface)]"
-                  onClick={() => send(s)}
-                >
-                  {s}
-                </Button>
-              ))}
+          <div className="rise-in mx-auto max-w-[660px] pb-1 pt-2 sm:pt-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-veg-tint)] bg-[var(--color-veg-tint)] px-2.5 py-1 text-[11px] font-semibold text-[var(--color-veg-green)]">
+                <ShieldCheck size={12} aria-hidden="true" />
+                Safe by default
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-secondary)]">
+                Hinglish bhi chalega
+              </span>
             </div>
-            <div className="mt-7 grid gap-2 text-xs text-[var(--color-text-muted)] sm:grid-cols-3">
-              <div className="rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-3 py-2.5">
-                <span className="font-semibold text-[var(--color-text-secondary)]">Diet-aware</span>
-                <p className="mt-0.5 leading-relaxed">Veg, Jain, egg &amp; non-veg menus filtered live.</p>
+            <h2 className="mt-3 max-w-[18ch] font-display text-[1.9rem] font-semibold leading-[1.06] tracking-tight text-[var(--color-text-primary)] sm:max-w-none sm:text-[2.35rem]">
+              What are you craving{" "}
+              <span className="text-[var(--color-brand-text)]">today?</span>
+            </h2>
+            <p className="mt-2 max-w-[54ch] text-sm leading-relaxed text-[var(--color-text-secondary)]">
+              Pick a craving or describe a cuisine, dish, spice level, budget, or ETA. Every item is
+              checked against your diet and allergens before it reaches your cart.
+            </p>
+
+            <div className="mt-5">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--color-text-muted)]">
+                Quick cravings
+              </p>
+              <div className="no-scrollbar -mx-1 mt-2 flex gap-2 overflow-x-auto px-1 pb-1 sm:flex-wrap sm:overflow-visible">
+                {CRAVING_CHIPS.map((chip) => (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    onClick={() => send(chip.prompt)}
+                    title={chip.prompt}
+                    className="group inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-2 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] py-1 pl-1 pr-3.5 text-xs font-semibold text-[var(--color-text-primary)] shadow-[0_1px_2px_rgba(28,25,23,0.04)] transition-[transform,border-color,box-shadow] duration-150 ease-out hover:-translate-y-px hover:border-[var(--color-brand-primary)]/40 hover:shadow-[0_6px_16px_-10px_rgba(28,25,23,0.35)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] motion-reduce:transition-none motion-reduce:hover:translate-y-0"
+                  >
+                    <span
+                      className="h-8 w-8 shrink-0 overflow-hidden rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)]"
+                      aria-hidden="true"
+                    >
+                      <img
+                        src={chip.img}
+                        alt=""
+                        loading="lazy"
+                        decoding="async"
+                        draggable={false}
+                        className="h-full w-full object-cover"
+                      />
+                    </span>
+                    {chip.label}
+                  </button>
+                ))}
               </div>
-              <div className="rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-3 py-2.5">
-                <span className="font-semibold text-[var(--color-text-secondary)]">Allergen-checked</span>
-                <p className="mt-0.5 leading-relaxed">Hidden ingredient matches are blocked.</p>
+            </div>
+
+            <div className="mt-5">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--color-text-muted)]">
+                Start with a prompt
+              </p>
+              <div className="mt-2 grid gap-2.5 sm:grid-cols-2">
+                {STARTER_CARDS.map(({ title, subtitle, prompt, Icon }) => (
+                  <button
+                    key={title}
+                    type="button"
+                    onClick={() => send(prompt)}
+                    className="group flex min-h-[44px] cursor-pointer items-start gap-3 rounded-[var(--radius-card)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-3.5 text-left shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition-[transform,border-color,box-shadow] duration-150 ease-out hover:-translate-y-px hover:border-[var(--color-brand-primary)]/35 hover:shadow-[0_10px_26px_-18px_rgba(28,25,23,0.35)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] motion-reduce:transition-none motion-reduce:hover:translate-y-0"
+                  >
+                    <span
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)]"
+                      aria-hidden="true"
+                    >
+                      <Icon size={16} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-semibold leading-snug text-[var(--color-text-primary)]">
+                        {title}
+                      </span>
+                      <span className="mt-0.5 block text-xs leading-relaxed text-[var(--color-text-muted)]">
+                        {subtitle}
+                      </span>
+                    </span>
+                    <ChevronRight
+                      size={15}
+                      className="mt-0.5 shrink-0 text-[var(--color-border-strong)] transition-colors duration-150 group-hover:text-[var(--color-brand-primary)] motion-reduce:transition-none"
+                      aria-hidden="true"
+                    />
+                  </button>
+                ))}
               </div>
-              <div className="rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-3 py-2.5">
-                <span className="font-semibold text-[var(--color-text-secondary)]">Cart preview</span>
-                <p className="mt-0.5 leading-relaxed">Review totals and ETA before placing.</p>
-              </div>
+            </div>
+
+            <div className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-[var(--radius-card)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-3.5 py-3 text-[11px] leading-relaxed text-[var(--color-text-secondary)]">
+              <span className="inline-flex items-center gap-1.5">
+                <ShieldCheck size={13} className="text-[var(--color-veg-green)]" aria-hidden="true" />
+                Diet &amp; allergens checked live
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <IndianRupee size={12} className="text-[var(--color-brand-primary)]" aria-hidden="true" />
+                <span className="tabular-nums">Transparent INR totals before you confirm</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <Clock size={12} className="text-[var(--color-text-muted)]" aria-hidden="true" />
+                Live tracking after ordering
+              </span>
             </div>
           </div>
         ) : (
@@ -1163,10 +1270,10 @@ export const ChatPanel = React.forwardRef<
               >
                 {m.role === "assistant" && (
                   <span
-                    className="mt-0.5 hidden h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)] sm:flex"
+                    className="mt-0.5 hidden h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)] sm:flex"
                     aria-hidden="true"
                   >
-                    <Sparkles size={13} />
+                    <Sparkles size={14} />
                   </span>
                 )}
                 <div
@@ -1174,13 +1281,13 @@ export const ChatPanel = React.forwardRef<
                 >
                   {m.role === "user" ? (
                     m.content && (
-                      <div className="rounded-[var(--radius-card)] border border-[var(--color-brand-primary)]/15 bg-[var(--color-bg-accent-tint)] px-4 py-2.5 text-sm leading-relaxed text-[var(--color-text-primary)] shadow-[0_1px_2px_rgba(28,25,23,0.03)]">
+                      <div className="rounded-[var(--radius-card)] rounded-br-[4px] border border-[var(--color-brand-primary)]/15 bg-[var(--color-bg-accent-tint)] px-4 py-2.5 text-sm leading-relaxed text-[var(--color-text-primary)] shadow-[0_1px_2px_rgba(28,25,23,0.03)]">
                         <span className="whitespace-pre-wrap">{m.content}</span>
                       </div>
                     )
                   ) : (
                     (m.content || m.status === "streaming") && (
-                      <div className="rounded-[var(--radius-card)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3 text-[0.9rem] leading-relaxed text-[var(--color-text-primary)] shadow-[0_1px_2px_rgba(28,25,23,0.03)]">
+                      <div className="rounded-[var(--radius-card)] rounded-tl-[4px] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3 text-[0.9rem] leading-relaxed text-[var(--color-text-primary)] shadow-[0_1px_2px_rgba(28,25,23,0.03)]">
                         {m.content ? (
                           renderMarkdown(m.content)
                         ) : (
@@ -1206,7 +1313,7 @@ export const ChatPanel = React.forwardRef<
                   )}
                   {m.role === "assistant" && recs && recs.items.length > 0 && (
                     <div className="mt-2.5">
-                      <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-[var(--color-text-muted)]">
+                      <p className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-2.5 py-1 text-[11px] font-semibold text-[var(--color-text-secondary)]">
                         <ShieldCheck
                           size={12}
                           className="text-[var(--color-veg-green)]"
@@ -1232,7 +1339,7 @@ export const ChatPanel = React.forwardRef<
                   )}
                   {m.role === "assistant" && pairings.length > 0 && (
                     <div className="mt-2.5">
-                      <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-[var(--color-text-muted)]">
+                      <p className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-2.5 py-1 text-[11px] font-semibold text-[var(--color-text-secondary)]">
                         <UtensilsCrossed
                           size={12}
                           className="text-[var(--color-brand-primary)]"
@@ -1327,12 +1434,13 @@ export const ChatPanel = React.forwardRef<
         }}
         className="border-t border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-3 py-3 sm:px-4"
       >
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] p-1.5 shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--color-brand-primary)]/45 focus-within:bg-[var(--color-bg-surface)] focus-within:shadow-[0_10px_26px_-20px_rgba(204,61,0,0.55)] sm:gap-2">
           {speechSupported && (
             <Button
               type="button"
-              variant={listening ? "secondary" : "outline"}
+              variant={listening ? "secondary" : "ghost"}
               size="sm"
+              className="shrink-0 rounded-full"
               onClick={toggleMic}
               aria-label={listening ? "Stop voice input" : "Start voice input"}
             >
@@ -1342,8 +1450,9 @@ export const ChatPanel = React.forwardRef<
           {ttsSupported && (
             <Button
               type="button"
-              variant={speakReplies ? "secondary" : "outline"}
+              variant={speakReplies ? "secondary" : "ghost"}
               size="sm"
+              className="shrink-0 rounded-full"
               onClick={() => setSpeakReplies((v) => !v)}
               aria-label={speakReplies ? "Mute spoken replies" : "Speak replies"}
               title={speakReplies ? "Mute replies" : "Speak replies"}
@@ -1362,13 +1471,14 @@ export const ChatPanel = React.forwardRef<
                 : "Ask Genie to find dishes, edit your cart, or preview an order… (Hinglish ok)"
             }
             aria-label="Message Genie"
-            className="shadow-[0_1px_2px_rgba(28,25,23,0.03)]"
+            className="min-h-[40px] border-transparent bg-transparent px-2 shadow-none focus:border-transparent focus:ring-0 max-md:min-h-[44px]"
           />
           {streaming && (
             <Button
               type="button"
               variant="outline"
               size="sm"
+              className="shrink-0 rounded-full"
               onClick={stopStreaming}
               aria-label="Stop generating"
             >
@@ -1376,11 +1486,19 @@ export const ChatPanel = React.forwardRef<
               <span className="hidden sm:inline">Stop</span>
             </Button>
           )}
-          <Button type="submit" disabled={!draft.trim()} aria-label="Send message">
+          <Button
+            type="submit"
+            disabled={!draft.trim()}
+            aria-label="Send message"
+            className="min-h-[40px] shrink-0 rounded-[10px] px-3 max-md:min-h-[44px]"
+          >
             <Send size={15} />
             <span className="hidden sm:inline">Send</span>
           </Button>
         </div>
+        <p className="mt-1.5 hidden text-center text-[10px] text-[var(--color-text-muted)] sm:block">
+          Genie checks your diet &amp; allergens before adding any dish to your cart.
+        </p>
       </form>
     </Card>
   );

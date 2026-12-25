@@ -1,7 +1,15 @@
 "use client";
 
 import * as React from "react";
-import { ShieldCheck, ShoppingBag, Sparkles, UserRound, Wallet, X } from "lucide-react";
+import {
+  MapPin,
+  ShieldCheck,
+  ShoppingBag,
+  Sparkles,
+  UserRound,
+  Wallet,
+  X,
+} from "lucide-react";
 import { Button } from "@/components/ui/primitives";
 import { AuthScreen } from "@/components/genie/AuthScreen";
 import { ProfileDrawer } from "@/components/genie/ProfileDrawer";
@@ -32,6 +40,12 @@ import type {
 const CART_REFRESH_TOOLS = new Set(["add_to_cart", "preview_order", "place_order", "cancel_order"]);
 const ORDER_REFRESH_TOOLS = new Set(["place_order", "cancel_order"]);
 const SHEET_DISMISS_PX = 90;
+const DIET_PILL: Record<string, string> = {
+  veg: "border-[var(--color-veg-tint)] bg-[var(--color-veg-tint)] text-[var(--color-veg-green)]",
+  jain: "border-[var(--color-jain-tint)] bg-[var(--color-jain-tint)] text-[var(--color-jain-teal)]",
+  eggetarian: "border-[var(--color-egg-tint)] bg-[var(--color-egg-tint)] text-[var(--color-egg-amber)]",
+  nonveg: "border-[var(--color-nonveg-tint)] bg-[var(--color-nonveg-tint)] text-[var(--color-nonveg-brown)]",
+};
 
 export default function Home() {
   const [user, setUser] = React.useState<UserProfile | null>(null);
@@ -481,15 +495,22 @@ export default function Home() {
 
   if (loading) {
     return (
-      <main className="flex min-h-screen items-center justify-center p-4">
+      <main className="flex min-h-screen items-center justify-center bg-[var(--color-bg-canvas)] p-4">
         <div
-          className="w-full max-w-[420px] rounded-[var(--radius-card)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-6 shadow-[0_1px_2px_rgba(28,25,23,0.04),0_14px_34px_-24px_rgba(28,25,23,0.22)]"
+          className="w-full max-w-[420px] rounded-[18px] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-6 shadow-[0_1px_2px_rgba(28,25,23,0.04),0_18px_40px_-30px_rgba(28,25,23,0.28)]"
           aria-live="polite"
           aria-busy="true"
         >
           <div className="flex items-center gap-2.5">
-            <span className="h-8 w-8 rounded-[10px] bg-[var(--color-bg-accent-tint)]" />
-            <span className="h-4 w-28 rounded-full bg-[var(--color-bg-subtle)] animate-pulse motion-reduce:animate-none" />
+            <span className="flex h-9 w-9 items-center justify-center rounded-[11px] bg-[var(--color-brand-primary)] text-white">
+              <Sparkles size={16} aria-hidden="true" />
+            </span>
+            <div>
+              <span className="block font-display text-base font-bold tracking-tight text-[var(--color-brand-primary)]">
+                Twiggy Genie
+              </span>
+              <span className="block h-2 w-24 rounded-full bg-[var(--color-bg-subtle)] mt-1" />
+            </div>
           </div>
           <p className="mt-5 text-xs font-medium text-[var(--color-text-muted)]">Loading Genie…</p>
           <div className="mt-3 space-y-2.5">
@@ -526,54 +547,69 @@ export default function Home() {
   );
 
   return (
-    <div className="flex min-h-screen flex-col pb-[76px] lg:pb-0">
-      <header className="sticky top-0 z-30 flex h-[56px] items-center gap-3 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)] lg:px-6">
-        <span className="flex items-center gap-2.5">
-          <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)]">
-            <Sparkles size={15} />
-          </span>
-          <span className="font-display text-lg font-bold tracking-tight text-[var(--color-brand-primary)]">
-            Twiggy Genie
-          </span>
-        </span>
-        <span className="hidden items-center gap-1.5 sm:flex">
-          <span className="rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-secondary)]">
-            {user.city}
-          </span>
-          <span className="rounded-full border border-[var(--color-veg-tint)] bg-[var(--color-veg-tint)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-veg-green)]">
-            {user.diet}
-          </span>
-          <span className="inline-flex items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-secondary)]">
-            <Wallet size={12} className="text-[var(--color-brand-primary)]" aria-hidden="true" />
-            Budget{" "}
-            <span className="font-mono tabular-nums text-[var(--color-text-primary)]">
-              {inr(user.defaultBudget)}
+    <div className="flex min-h-screen flex-col bg-[var(--color-bg-canvas)] pb-[78px] lg:pb-0">
+      <header className="sticky top-0 z-30 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]/95 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+        <div className="mx-auto flex h-[56px] w-full max-w-[1440px] items-center gap-2.5 px-4 sm:gap-3 lg:px-6">
+          <span className="flex shrink-0 items-center gap-2.5">
+            <span
+              className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-[var(--color-brand-primary)] text-white shadow-[0_8px_18px_-10px_rgba(204,61,0,0.8)]"
+              aria-hidden="true"
+            >
+              <Sparkles size={15} />
+            </span>
+            <span className="font-display text-lg font-bold tracking-tight text-[var(--color-brand-primary)]">
+              Twiggy Genie
             </span>
           </span>
-          <span className="hidden items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-secondary)] md:inline-flex">
-            <ShieldCheck size={12} className="text-[var(--color-brand-primary)]" />
-            {user.allergens.length ? user.allergens.join(", ") : "no allergens"}
+          <span className="ml-1 hidden items-center gap-1.5 md:flex">
+            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-secondary)]">
+              <MapPin size={11} className="text-[var(--color-brand-primary)]" aria-hidden="true" />
+              {user.city}
+            </span>
+            <span
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold capitalize ${
+                DIET_PILL[user.diet] ?? DIET_PILL.veg
+              }`}
+            >
+              {user.diet}
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-secondary)]">
+              <Wallet size={12} className="text-[var(--color-brand-primary)]" aria-hidden="true" />
+              Budget{" "}
+              <span className="font-mono tabular-nums text-[var(--color-text-primary)]">
+                {inr(user.defaultBudget)}
+              </span>
+            </span>
+            <span className="hidden items-center gap-1 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-secondary)] lg:inline-flex">
+              <ShieldCheck size={12} className="text-[var(--color-brand-primary)]" aria-hidden="true" />
+              {user.allergens.length ? user.allergens.join(", ") : "no allergens"}
+            </span>
           </span>
-        </span>
-        <div className="ml-auto flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setProfileOpen(true)}>
-            <UserRound size={14} />
-            <span className="hidden sm:inline">Profile</span>
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className="lg:hidden"
-            onClick={() => setCartOpen(true)}
-            aria-label="Open live cart"
-          >
-            <ShoppingBag size={14} />
-            <span className="font-mono tabular-nums">{cart?.itemCount ?? 0}</span>
-          </Button>
+          <div className="ml-auto flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              className="rounded-full"
+              onClick={() => setProfileOpen(true)}
+            >
+              <UserRound size={14} />
+              <span className="hidden sm:inline">Profile</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="rounded-full lg:hidden"
+              onClick={() => setCartOpen(true)}
+              aria-label="Open live cart"
+            >
+              <ShoppingBag size={14} />
+              <span className="font-mono tabular-nums">{cart?.itemCount ?? 0}</span>
+            </Button>
+          </div>
         </div>
       </header>
 
-      <div className="mx-auto grid w-full max-w-[1440px] flex-1 gap-4 p-4 lg:grid-cols-[minmax(0,680px)_360px] lg:justify-center lg:gap-5 lg:p-6 xl:grid-cols-[minmax(0,680px)_384px]">
+      <div className="mx-auto grid w-full max-w-[1440px] flex-1 gap-4 p-3 sm:p-4 lg:grid-cols-[minmax(0,680px)_360px] lg:justify-center lg:gap-5 lg:p-6 xl:grid-cols-[minmax(0,680px)_384px]">
         <main className="flex min-w-0 flex-col gap-4">
           {displayedOrder && (
             <OrderTracker
@@ -617,8 +653,19 @@ export default function Home() {
       </div>
 
       {/* Sticky mobile cart bar (below 1024px) */}
-      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-2.5 shadow-[0_-10px_30px_-22px_rgba(28,25,23,0.45)] lg:hidden">
+      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-3 py-2.5 shadow-[0_-12px_32px_-24px_rgba(28,25,23,0.5)] lg:hidden">
         <div className="mx-auto flex max-w-[680px] items-center gap-3">
+          <span
+            className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)]"
+            aria-hidden="true"
+          >
+            <ShoppingBag size={17} />
+            {(cart?.itemCount ?? 0) > 0 && (
+              <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--color-brand-primary)] px-1 font-mono text-[10px] font-bold tabular-nums text-white">
+                {cart?.itemCount ?? 0}
+              </span>
+            )}
+          </span>
           <div className="min-w-0 flex-1">
             <p className="truncate text-xs font-semibold text-[var(--color-text-primary)]">
               {cart?.restaurant?.name ?? "Live Cart"}
@@ -642,7 +689,7 @@ export default function Home() {
             type="button"
             variant={activePreview ? "primary" : "outline"}
             size="sm"
-            className="shrink-0"
+            className="min-h-[44px] shrink-0 rounded-[10px] px-3.5 font-semibold"
             onClick={() => setCartOpen(true)}
             aria-label={
               activePreview
@@ -665,12 +712,12 @@ export default function Home() {
           aria-label="Live Cart"
         >
           <div
-            className="absolute inset-0 bg-[var(--color-text-primary)]/40"
+            className="absolute inset-0 bg-[var(--color-text-primary)]/45"
             onClick={() => setCartOpen(false)}
             aria-hidden="true"
           />
           <div
-            className={`relative z-10 flex max-h-[88vh] flex-col overflow-hidden rounded-t-[16px] border-t border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] shadow-[0_-16px_44px_-24px_rgba(28,25,23,0.4)] ${
+            className={`relative z-10 flex max-h-[88vh] flex-col overflow-hidden rounded-t-[20px] border-t border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] shadow-[0_-16px_44px_-24px_rgba(28,25,23,0.45)] ${
               sheetDragging ? "" : "transition-transform duration-200 ease-out motion-reduce:transition-none"
             }`}
             style={{ transform: `translateY(${sheetDragY}px)` }}

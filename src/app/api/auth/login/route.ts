@@ -7,18 +7,30 @@ import { createToken, publicUser, setAuthCookie } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 export async function POST(req: Request) {
-  let body: Record<string, unknown>;
+  let raw: unknown;
   try {
-    body = (await req.json()) as Record<string, unknown>;
+    raw = await req.json();
   } catch {
     return NextResponse.json({ error: "invalid_json", message: "Request body must be valid JSON" }, { status: 400 });
   }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return NextResponse.json(
+      { error: "invalid_body", message: "Request body must be a JSON object." },
+      { status: 400 }
+    );
+  }
+  const body = raw as Record<string, unknown>;
 
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const password = typeof body.password === "string" ? body.password : "";
   if (!email || !password) {
     return NextResponse.json({ error: "invalid_credentials", message: "Email and password are required." }, { status: 400 });
+  }
+  if (!EMAIL_RE.test(email)) {
+    return NextResponse.json({ error: "invalid_email", message: "A valid email is required." }, { status: 400 });
   }
 
   const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);

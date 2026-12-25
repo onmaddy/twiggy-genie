@@ -15,12 +15,19 @@ type SignupOutcome = {
 };
 
 export async function POST(req: Request) {
-  let body: Record<string, unknown>;
+  let raw: unknown;
   try {
-    body = (await req.json()) as Record<string, unknown>;
+    raw = await req.json();
   } catch {
     return NextResponse.json({ error: "invalid_json", message: "Request body must be valid JSON" }, { status: 400 });
   }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return NextResponse.json(
+      { error: "invalid_body", message: "Request body must be a JSON object." },
+      { status: 400 }
+    );
+  }
+  const body = raw as Record<string, unknown>;
 
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const password = typeof body.password === "string" ? body.password : "";
@@ -30,7 +37,12 @@ export async function POST(req: Request) {
   const diet = typeof body.diet === "string" ? body.diet : "nonveg";
   const allergens = body.allergens === undefined ? [] : normalizeAllergens(body.allergens);
   const budgetRaw = body.default_budget ?? body.defaultBudget ?? 500;
-  const defaultBudget = typeof budgetRaw === "number" ? budgetRaw : Number(budgetRaw);
+  const defaultBudget =
+    typeof budgetRaw === "number"
+      ? budgetRaw
+      : typeof budgetRaw === "string" && budgetRaw.trim() !== ""
+      ? Number(budgetRaw)
+      : NaN;
 
   const idempotencyKey = getIdempotencyKey(req);
   const outcome = await withIdempotency<SignupOutcome>(

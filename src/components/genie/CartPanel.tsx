@@ -161,22 +161,27 @@ export function CartPanel({
     : !canCheckout;
 
   return (
-    <Card className="flex h-full flex-col overflow-hidden shadow-[0_1px_2px_rgba(28,25,23,0.04),0_18px_44px_-32px_rgba(28,25,23,0.28)]">
-      <div className="flex items-center gap-2.5 border-b border-[var(--color-border-subtle)] px-4 py-3">
+    <Card className="flex h-full flex-col overflow-hidden border-[var(--color-border-subtle)] shadow-[0_1px_2px_rgba(28,25,23,0.04),0_18px_44px_-32px_rgba(28,25,23,0.28)]">
+      <div className="flex items-center gap-2.5 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3">
         <span
-          className={`flex h-7 w-7 items-center justify-center rounded-[9px] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)] ${
+          className={`flex h-8 w-8 items-center justify-center rounded-[10px] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)] ${
             bump ? "cart-bump" : ""
           }`}
           aria-hidden="true"
         >
-          <ShoppingBag size={14} />
+          <ShoppingBag size={15} />
         </span>
-        <span className="font-display text-sm font-semibold tracking-tight text-[var(--color-text-primary)]">
-          Live Cart
-        </span>
+        <div className="min-w-0">
+          <p className="font-display text-sm font-semibold leading-tight tracking-tight text-[var(--color-text-primary)]">
+            Live Cart
+          </p>
+          <p className="truncate text-[10px] leading-tight text-[var(--color-text-muted)]">
+            {cart?.restaurant?.name ?? "Checked before every order"}
+          </p>
+        </div>
         {cart && cart.itemCount > 0 && (
           <Pill
-            className={`bg-[var(--color-bg-subtle)] text-[var(--color-text-secondary)] ${
+            className={`border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] text-[var(--color-text-secondary)] ${
               bump ? "cart-bump" : ""
             }`}
           >
@@ -186,7 +191,7 @@ export function CartPanel({
         <Button
           variant="ghost"
           size="sm"
-          className="ml-auto"
+          className="ml-auto shrink-0 rounded-full"
           onClick={refresh}
           disabled={busy}
           aria-label="Refresh cart"
@@ -196,26 +201,42 @@ export function CartPanel({
       </div>
 
       {!cart || cart.items.length === 0 ? (
-        <div className="flex flex-1 flex-col items-center justify-center px-6 py-12 text-center">
-          <span className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--color-bg-subtle)] text-[var(--color-text-muted)]">
-            <ShoppingBag size={20} aria-hidden="true" />
+        <div className="flex flex-1 flex-col items-center justify-center px-6 py-10 text-center">
+          <span className="flex h-14 w-14 items-center justify-center rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] text-[var(--color-brand-primary)]">
+            <ShoppingBag size={22} aria-hidden="true" />
           </span>
-          <p className="mt-3 text-sm font-semibold text-[var(--color-text-primary)]">
+          <p className="mt-3 font-display text-base font-semibold text-[var(--color-text-primary)]">
             Your cart is empty
           </p>
-          <p className="mt-1 max-w-[26ch] text-xs leading-relaxed text-[var(--color-text-muted)]">
-            Items verified by Genie appear here immediately with diet &amp; allergen checks.
+          <p className="mt-1 max-w-[28ch] text-xs leading-relaxed text-[var(--color-text-muted)]">
+            Ask Genie for a dish. Safe picks land here instantly with diet &amp; allergen checks
+            applied.
           </p>
+          <ol className="mt-4 w-full max-w-[230px] space-y-1.5 text-left">
+            {["Tell Genie what you crave", "Review totals & ETA", "Confirm once to place"].map(
+              (step, i) => (
+                <li
+                  key={step}
+                  className="flex items-center gap-2 rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-2.5 py-2 text-[11px] text-[var(--color-text-secondary)]"
+                >
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--color-bg-surface)] font-mono text-[10px] font-semibold text-[var(--color-brand-text)]">
+                    {i + 1}
+                  </span>
+                  {step}
+                </li>
+              )
+            )}
+          </ol>
         </div>
       ) : (
         <>
-          <div className="border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)]/60 px-4 py-3">
+          <div className="border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-4 py-3">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <p className="truncate font-display text-sm font-semibold text-[var(--color-text-primary)]">
                   {cart.restaurant?.name ?? "Restaurant"}
                 </p>
-                <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--color-text-muted)]">
+                <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--color-text-muted)]">
                   {cart.restaurant?.cuisine && (
                     <span className="inline-flex items-center gap-1">
                       <MapPin size={11} aria-hidden="true" />
@@ -236,8 +257,8 @@ export function CartPanel({
                 <Pill
                   className={
                     cart.restaurant.isOpen
-                      ? "bg-[var(--color-veg-tint)] text-[var(--color-veg-green)]"
-                      : "bg-[var(--color-guardrail-bg)] text-[var(--color-guardrail-text)]"
+                      ? "border border-[var(--color-veg-tint)] bg-[var(--color-veg-tint)] text-[var(--color-veg-green)]"
+                      : "border border-[var(--color-guardrail-border)] bg-[var(--color-guardrail-bg)] text-[var(--color-guardrail-text)]"
                   }
                 >
                   <span
@@ -254,22 +275,23 @@ export function CartPanel({
             </div>
           </div>
 
-          <div className="flex-1 divide-y divide-[var(--color-border-subtle)] overflow-y-auto px-4">
+          <div className="thin-scrollbar flex-1 divide-y divide-[var(--color-border-subtle)] overflow-y-auto px-4">
             {cart.items.map((item) => {
               const itemPending = pendingItem === item.dishId;
               return (
                 <div key={item.cartItemId} className="flex items-start gap-3 py-3.5">
-                  <div className="w-[80px] shrink-0">
+                  <div className="w-[84px] shrink-0">
                     <DishThumb
                       name={item.name}
                       className="aspect-[4/3] w-full border border-[var(--color-border-subtle)]"
+                      rounded="rounded-[10px]"
                       iconSize={18}
                       showCaption
                     />
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-start justify-between gap-2">
-                      <p className="text-sm font-medium leading-snug text-[var(--color-text-primary)]">
+                      <p className="text-sm font-semibold leading-snug text-[var(--color-text-primary)]">
                         {item.name}
                       </p>
                       <span className="shrink-0 font-mono text-sm font-semibold tabular-nums text-[var(--color-text-primary)]">
@@ -287,7 +309,9 @@ export function CartPanel({
                             Contains {formatAllergenLabel(allergen)}
                           </span>
                         ))}
-                      <div className="inline-flex items-center gap-2">
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-2">
+                      <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] p-1">
                         <button
                           type="button"
                           onClick={() => void updateQuantity(item.dishId, item.quantity - 1)}
@@ -297,7 +321,7 @@ export function CartPanel({
                               ? `Decrease ${item.name} quantity`
                               : `Remove ${item.name} from cart`
                           }
-                          className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
+                          className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-border-strong)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
                         >
                           {itemPending ? (
                             <Loader2 size={13} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
@@ -317,7 +341,7 @@ export function CartPanel({
                           onClick={() => void updateQuantity(item.dishId, item.quantity + 1)}
                           disabled={pendingItem !== null || confirming}
                           aria-label={`Increase ${item.name} quantity`}
-                          className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
+                          className="inline-flex h-9 w-9 min-h-[36px] min-w-[36px] items-center justify-center rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-border-strong)] cursor-pointer disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px]"
                         >
                           {itemPending ? (
                             <Loader2 size={13} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
@@ -336,8 +360,8 @@ export function CartPanel({
                       )}
                     </div>
                     {item.isSafeForUser ? (
-                      <p className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-[var(--color-veg-green)]">
-                        <ShieldCheck size={12} aria-hidden="true" />
+                      <p className="mt-2 inline-flex items-center gap-1 rounded-full bg-[var(--color-veg-tint)] px-2 py-0.5 text-[10px] font-semibold text-[var(--color-veg-green)]">
+                        <ShieldCheck size={11} aria-hidden="true" />
                         Matches your diet &amp; allergen profile
                       </p>
                     ) : (
@@ -362,11 +386,11 @@ export function CartPanel({
               </p>
             )}
             <dl className="space-y-1.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--color-text-secondary)]">
+              <div className="flex items-end justify-between gap-2">
+                <dt className="pb-0.5 text-[var(--color-text-secondary)]">
                   Subtotal ({cart.itemCount} item{cart.itemCount === 1 ? "" : "s"})
                 </dt>
-                <dd className="font-mono text-lg font-semibold leading-none tabular-nums text-[var(--color-text-primary)]">
+                <dd className="font-mono text-[1.35rem] font-bold leading-none tabular-nums text-[var(--color-text-primary)]">
                   {inr(cart.totalAmount)}
                 </dd>
               </div>
@@ -387,7 +411,7 @@ export function CartPanel({
 
             {previewActive && (
               <div
-                className="mt-3 flex items-center justify-between gap-2 rounded-[var(--radius-button)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-2.5 py-2 text-[11px]"
+                className="mt-3 flex items-center justify-between gap-2 rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-2.5 py-2 text-[11px]"
                 role="timer"
                 aria-label={`Preview expires in ${formatCountdown(remainingMs)}`}
               >
@@ -402,7 +426,7 @@ export function CartPanel({
             )}
             {previewExpired && (
               <div
-                className="mt-3 flex items-center justify-between gap-2 rounded-[var(--radius-button)] border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-2.5 py-2 text-[11px] text-[var(--color-warn-text)]"
+                className="mt-3 flex items-center justify-between gap-2 rounded-[10px] border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-2.5 py-2 text-[11px] text-[var(--color-warn-text)]"
                 role="status"
               >
                 <span className="inline-flex items-center gap-1.5 font-medium">
@@ -416,7 +440,7 @@ export function CartPanel({
             {highValue && (
               <div
                 role="note"
-                className="mt-3 rounded-[var(--radius-button)] border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] p-3 text-[11px] leading-relaxed text-[var(--color-warn-text)]"
+                className="mt-3 rounded-[10px] border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] p-3 text-[11px] leading-relaxed text-[var(--color-warn-text)]"
               >
                 <p className="flex items-center gap-1.5 text-xs font-semibold">
                   <ShieldAlert size={13} aria-hidden="true" />
@@ -440,7 +464,7 @@ export function CartPanel({
 
             <Button
               type="button"
-              className="mt-3 w-full"
+              className="mt-3 min-h-[48px] w-full rounded-[10px] text-sm font-semibold shadow-[0_12px_26px_-14px_rgba(204,61,0,0.7)] active:translate-y-0"
               onClick={() => void handleFooterCta()}
               disabled={ctaDisabled}
               aria-label={
