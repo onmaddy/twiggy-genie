@@ -1,4 +1,7 @@
 import { getAuthUser } from "@/lib/auth";
+import { db } from "@/db";
+import { users } from "@/db/schema";
+import { eq } from "drizzle-orm";
 import { buildAgentSystemPrompt } from "@/lib/agent/systemPrompt";
 import { buildAgentContext, getPendingConfirmationForUser } from "@/lib/agent/context";
 import {
@@ -67,6 +70,79 @@ const ORDER_PLACED_CLAIM_RE =
 
 const MAX_TOOL_ROUNDS = 6;
 const MAX_SEARCH_CALLS_PER_TURN = 2;
+const DELIVERY_ADDRESS_REQUIRED = "Delivery address required";
+const ADDRESS_REQUEST_REPLY =
+  'Delivery address required before I can preview your order. Please share your full delivery address with Flat/House, Street/Area, and a nearby landmark — for example: "Deliver to Flat 402, Wakad, near D-Mart".';
+const ADDRESS_RETRY_REPLY =
+  'Delivery address required. Please share your full delivery address with Flat/House, Street/Area, and a nearby landmark — for example: "Deliver to Flat 402, Wakad, near D-Mart".';
+const ADDRESS_FOLLOWUP_CUE_RE =
+  /\b(?:delivery address required|share your (?:full )?delivery address|add your (?:full )?delivery address|what(?:'s| is) your (?:full )?delivery address)\b/i;
+const EXPLICIT_ADDRESS_LEAD_RE =
+  /^(?:(?:please\s+)?(?:deliver|ship|send|drop)(?:\s+(?:it|my\s+order|the\s+order|my\s+food))?\s+(?:to|at)\b|(?:my\s+)?(?:full\s+)?(?:delivery\s+)?address\s*(?:is|:)|address\s*:)/i;
+const ADDRESS_LEAD_STRIP_RE =
+  /^(?:(?:please\s+)?(?:deliver|ship|send|drop)(?:\s+(?:it|my\s+order|the\s+order|my\s+food))?\s+(?:to|at)|(?:my\s+)?(?:full\s+)?(?:delivery\s+)?address\s*(?:is|:)|address\s*:|(?:use|save)\s+(?:this\s+)?address\s*:?)\s*/i;
+const ADDRESS_WORD_RE =
+  /\b(?:flat|house|apt|apartment|room|floor|building|bldg|tower|block|sector|phase|street|road|rd|marg|lane|ln|nagar|colony|society|residency|enclave|layout|extension|extn|area|village|city|district|near|opposite|beside|behind|landmark|chowk|circle|park|gate|wing|wakad|baner|kothrud|hinjewadi|andheri|bandra|powai|indiranagar|koramangala)\b/i;
+
+function hasUsableDeliveryAddress(address: string | null | undefined): boolean {
+  const value = String(address ?? "").trim();
+  if (!value) return false;
+  if (value.toLowerCase() === DELIVERY_ADDRESS_REQUIRED.toLowerCase()) return false;
+  if (/^address on file in your profile$/i.test(value)) return false;
+  return true;
+}
+
+/** Parse a free-form chat address reply into a clean single-string address. */
+function parseDeliveryAddressReply(raw: string): string | null {
+  let text = String(raw ?? "")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text || text.length > 320) return null;
+  for (let i = 0; i < 2; i++) {
+    const next = text.replace(ADDRESS_LEAD_STRIP_RE, "").trim();
+    if (next === text) break;
+    text = next;
+  }
+  text = text
+    .replace(/^[,;:\-\s]+|[,;:\-\s]+$/g, "")
+    .replace(/\s*,\s*/g, ", ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text || text.length < 6) return null;
+  text = sanitizeUntrustedText(text).slice(0, 180).trim();
+  if (!text || /\[FILTERED\]/i.test(text)) return null;
+  const lower = text.toLowerCase();
+  if (
+    /^(?:yes+|yeah|yep|y|no|nope|ok(?:ay)?|sure|confirm(?:ed)?|go\s+ahead|proceed|haan|han|nahi|wait|cancel|stop|thanks?)[\s.!?]*$/.test(
+      lower
+    )
+  ) {
+    return null;
+  }
+  if (classifyOrderFlowIntent(text, "") || classifyCancelIntent(text, "")) return null;
+  if (/^(?:why|what|where|when|how|who|which|can\s+you|could\s+you|do\s+you|is\s+it)\b/i.test(lower) && !/\d/.test(text)) {
+    return null;
+  }
+  if (!/[a-zA-Z\u0900-\u097F]/.test(text)) return null;
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length < 2) return null;
+  const hasDigit = /\d/.test(text);
+  const hasComma = text.includes(",");
+  const hasAddressWord = ADDRESS_WORD_RE.test(text);
+  if (!hasComma && !hasDigit && !hasAddressWord) return null;
+  if (!hasComma && !hasDigit && !(hasAddressWord && words.length >= 2)) return null;
+  if (
+    /\b(?:use|same|saved|profile|existing)\b[^,]{0,20}\baddress\b/i.test(text) &&
+    !hasDigit &&
+    !hasComma
+  ) {
+    return null;
+  }
+  return text;
+}
+
 const GREETING_REPLY = "Hey! What are you craving today?";
 const GREETING_REPEAT_REPLY = "Hi again! What would you like to eat today?";
 const EMPTY_CART_FOLLOWUP_REPLY =
@@ -246,13 +322,14 @@ function searchCacheKey(args: Record<string, unknown>): string {
 }
 
 export async function POST(req: Request) {
-  const user = await getAuthUser(req);
-  if (!user) {
+  const authUser = await getAuthUser(req);
+  if (!authUser) {
     return new Response(JSON.stringify({ error: "unauthorized", message: "Authentication required." }), {
       status: 401,
       headers: { "content-type": "application/json" },
     });
   }
+  let user = authUser;
 
   let chain: ReturnType<typeof getProviderChain>;
   try {
@@ -299,6 +376,17 @@ export async function POST(req: Request) {
       break;
     }
   }
+  const hasSavedAddress = hasUsableDeliveryAddress(user.address);
+  const addressPending =
+    !hasSavedAddress && ADDRESS_FOLLOWUP_CUE_RE.test(prevAssistantMsg);
+  const explicitAddressLead =
+    !hasSavedAddress &&
+    !addressPending &&
+    EXPLICIT_ADDRESS_LEAD_RE.test(latestUserText.trim());
+  const parsedAddressReply =
+    addressPending || explicitAddressLead
+      ? parseDeliveryAddressReply(latestUserText)
+      : null;
   const greetingFastPath = isGreetingMessage(latestUserText);
   const repeatedGreetingFastPath =
     greetingFastPath &&
@@ -322,7 +410,7 @@ export async function POST(req: Request) {
       ? null
       : classifyOrderFlowIntent(latestUserText, prevAssistantMsg);
   const followupPlan =
-    fastPath || cancelIntent || orderFlowIntent
+    fastPath || cancelIntent || orderFlowIntent || parsedAddressReply || addressPending
       ? null
       : resolveFollowupPlan(user.id, latestUserText, prevAssistantMsg, body.priorTurn);
   // "order it" with no referenced dish acts on the current cart (falls back to
@@ -441,7 +529,11 @@ export async function POST(req: Request) {
         if (lines.length) parts.push(lines.join("\n"));
         const summaryBits = [`Total: ${inr(total)}`];
         if (Number.isFinite(eta) && eta > 0) summaryBits.push(`ETA ${Math.round(eta)} min`);
-        if (address) summaryBits.push(`Deliver to: ${address}`);
+        if (!address || address.toLowerCase() === DELIVERY_ADDRESS_REQUIRED.toLowerCase()) {
+          summaryBits.push(DELIVERY_ADDRESS_REQUIRED);
+        } else {
+          summaryBits.push(`Deliver to: ${address}`);
+        }
         parts.push(summaryBits.join(" · "));
         if (highValue) {
           parts.push(
@@ -1274,6 +1366,21 @@ export async function POST(req: Request) {
             ? (call.rawResult as Record<string, any>)
             : {};
 
+        // Web/chat checkout gate: with items in the cart and no saved delivery
+        // address, ask for a full address + landmark before preview/place.
+        // Empty carts still fall through to preview_order's EMPTY_CART reply;
+        // headless /mcp tools never pass through this web chat route.
+        if (!hasUsableDeliveryAddress(user.address)) {
+          let hasItems = false;
+          try {
+            const cartPayload = await getCartPayload(user);
+            hasItems = cartPayload.items.length > 0;
+          } catch {
+            hasItems = false;
+          }
+          if (hasItems) return ADDRESS_REQUEST_REPLY;
+        }
+
         if (intent === "preview") {
           const previewCall = await executeBoundTool(user, "preview_order", {});
           send(previewCall.trace);
@@ -1463,6 +1570,51 @@ export async function POST(req: Request) {
         if (cancelIntent) {
           const reply = await runDeterministicCancel(cancelIntent);
           sendText(reply);
+          sendDone();
+          return;
+        }
+
+        if (parsedAddressReply) {
+          const savedAddress = parsedAddressReply;
+          try {
+            await db
+              .update(users)
+              .set({ address: savedAddress })
+              .where(eq(users.id, user.id));
+          } catch {
+            sendText(
+              "I couldn't save your delivery address just now. Please send your full address again."
+            );
+            sendDone();
+            return;
+          }
+          user = { ...user, address: savedAddress };
+          let hasCartItems = false;
+          try {
+            const cartPayload = await getCartPayload(user);
+            hasCartItems = cartPayload.items.length > 0;
+          } catch {
+            hasCartItems = false;
+          }
+          if (!hasCartItems) {
+            sendText(
+              `Saved your delivery address: ${savedAddress}. Your cart is empty — add items to your cart and ask me to preview your order whenever you're ready.`
+            );
+            sendDone();
+            return;
+          }
+          const previewReply = await runDeterministicOrderFlow("preview");
+          sendText(
+            `Saved your delivery address: ${savedAddress}.\n\n${
+              previewReply ?? "Tell me what you'd like to order."
+            }`
+          );
+          sendDone();
+          return;
+        }
+
+        if (addressPending) {
+          sendText(ADDRESS_RETRY_REPLY);
           sendDone();
           return;
         }
@@ -1693,6 +1845,38 @@ export async function POST(req: Request) {
                 for (const key of Object.keys(rawArgs)) {
                   if (key !== "restaurantId") delete rawArgs[key];
                 }
+              }
+            }
+
+            // Web/chat delivery-address gate for model-initiated checkout tools.
+            if (
+              (name === "preview_order" || name === "place_order") &&
+              !hasUsableDeliveryAddress(user.address)
+            ) {
+              let hasCartItems = false;
+              try {
+                const cartPayload = await getCartPayload(user);
+                hasCartItems = cartPayload.items.length > 0;
+              } catch {
+                hasCartItems = false;
+              }
+              if (hasCartItems) {
+                const rejection = guardrailRejection(
+                  "DELIVERY_ADDRESS_REQUIRED",
+                  "Delivery address required before previewing or placing an order. Ask the customer for their full delivery address with Flat/House, Street/Area, and a nearby landmark first."
+                );
+                const text = rejection.content[0].text;
+                send({
+                  type: "tool_trace",
+                  name,
+                  argsSummary: summarizeArgs(name, rawArgs),
+                  result: JSON.parse(text),
+                  errorCode: "DELIVERY_ADDRESS_REQUIRED",
+                  isError: true,
+                  durationMs: 0,
+                });
+                toolMessages.push({ role: "tool", toolCallId: call.id, name, content: text });
+                continue;
               }
             }
 

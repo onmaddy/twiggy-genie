@@ -2,6 +2,14 @@
 
 import * as React from "react";
 import { Button, Drawer, Input, Label, Select } from "@/components/ui/primitives";
+import {
+  AddressFields,
+  addressDraftHasAny,
+  formatAddressDraft,
+  parseAddress,
+  validateAddressDraft,
+  type AddressDraft,
+} from "./AddressFields";
 import { SUPPORTED_ALLERGENS, VALID_DIETS } from "@/lib/cities";
 import { inr } from "@/lib/utils";
 import type { UserProfile } from "@/lib/client-types";
@@ -23,7 +31,10 @@ export function ProfileDrawer({
   const [allergens, setAllergens] = React.useState<string[]>(user.allergens);
   const [city, setCity] = React.useState(user.city);
   const [budget, setBudget] = React.useState(String(user.defaultBudget));
-  const [address, setAddress] = React.useState(user.address ?? "");
+  const [addressDraft, setAddressDraft] = React.useState<AddressDraft>(() =>
+    parseAddress(user.address)
+  );
+  const [addressError, setAddressError] = React.useState<string | null>(null);
   const [name, setName] = React.useState(user.name ?? "");
   const [status, setStatus] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -33,21 +44,38 @@ export function ProfileDrawer({
     setAllergens(user.allergens);
     setCity(user.city);
     setBudget(String(user.defaultBudget));
-    setAddress(user.address ?? "");
+    setAddressDraft(parseAddress(user.address));
+    setAddressError(null);
     setName(user.name ?? "");
   }, [user]);
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
-    setBusy(true);
     setStatus(null);
+    setAddressError(null);
+
+    let formattedAddress = "";
+    if (addressDraftHasAny(addressDraft)) {
+      const validation = validateAddressDraft(addressDraft);
+      if (validation) {
+        setAddressError(validation);
+        return;
+      }
+      formattedAddress = formatAddressDraft(addressDraft);
+      if (!formattedAddress) {
+        setAddressError("Enter both Flat/House and Street/Area for your delivery address.");
+        return;
+      }
+    }
+
+    setBusy(true);
     try {
       const res = await fetch("/api/profile", {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           name,
-          address,
+          address: formattedAddress,
           city,
           diet,
           allergens,
@@ -90,8 +118,16 @@ export function ProfileDrawer({
           </p>
         </div>
         <div>
-          <Label htmlFor="p-address">Delivery address</Label>
-          <Input id="p-address" value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Flat, street, landmark" />
+          <Label>Delivery address</Label>
+          <AddressFields
+            draft={addressDraft}
+            onChange={setAddressDraft}
+            disabled={busy}
+            error={addressError}
+          />
+          <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--color-text-muted)]">
+            Saved as a single clean address used in order previews and receipts.
+          </p>
         </div>
         <div>
           <Label htmlFor="p-diet">Diet</Label>

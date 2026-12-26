@@ -7,7 +7,7 @@ export function buildSystemPrompt(user: TGUser, context: string): string {
 [TRUSTED_USER_PROFILE]
 name: ${user.name ?? "Customer"}
 city: ${user.city}
-address: ${user.address ?? "Address on file in your profile"}
+address: ${user.address?.trim() || "Delivery address required"}
 diet: ${user.diet}
 allergens: ${user.allergens.join(", ") || "none"}
 default_budget: ₹${user.defaultBudget.toLocaleString("en-IN")}

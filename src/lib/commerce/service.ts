@@ -951,7 +951,7 @@ export async function viewCartTool(user: TGUser, _args: any) {
       : null,
     etaMinutes,
     requiresHighValueConfirm: totalAmount > HIGH_VALUE_THRESHOLD,
-    deliveryAddress: user.address ?? "Address on file in your profile",
+    deliveryAddress: user.address?.trim() || "Delivery address required",
   });
 }
 

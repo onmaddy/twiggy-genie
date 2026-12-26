@@ -13,11 +13,20 @@ import {
 import { Button } from "@/components/ui/primitives";
 import { AuthScreen } from "@/components/genie/AuthScreen";
 import { ProfileDrawer } from "@/components/genie/ProfileDrawer";
-import { ChatPanel, type ChatPanelHandle } from "@/components/genie/ChatPanel";
+import {
+  ChatPanel,
+  type ChatPanelHandle,
+  type ReceiptDisplayMeta,
+} from "@/components/genie/ChatPanel";
 import { CartPanel, type CartMutationResult } from "@/components/genie/CartPanel";
 import { OrderTracker } from "@/components/genie/OrderTracker";
 import { formatEta, inr } from "@/lib/utils";
 import { createIdempotencyKey, postWithIdempotency } from "@/lib/http-client";
+import {
+  DEFAULT_ORDER_PREFS,
+  normalizeOrderPrefs,
+  type OrderUiPrefs,
+} from "@/lib/ui/orderPrefs";
 import {
   buildPlaceOrderErrorTrace,
   buildPlacedOrderTrace,
@@ -39,9 +48,29 @@ import type {
 
 const CART_REFRESH_TOOLS = new Set(["add_to_cart", "preview_order", "place_order", "cancel_order"]);
 const ORDER_REFRESH_TOOLS = new Set(["place_order", "cancel_order"]);
+const ACTIVE_ORDER_STATUSES = new Set(["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY"]);
+const ORDER_STATUS_LABELS: Record<string, string> = {
+  PLACED: "Placed",
+  ACCEPTED: "Accepted",
+  PREPARING: "Preparing",
+  OUT_FOR_DELIVERY: "Out for delivery",
+};
 const SHEET_DISMISS_PX = 90;
+
+function placedOrderIdFromTrace(trace: ChatToolTrace): string | null {
+  const result = trace.result as Record<string, any> | null | undefined;
+  const id = result?.order?.id ?? result?.orderId ?? result?.id;
+  return typeof id === "string" && id ? id : null;
+}
+
+function placedOrderIdFromPayload(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const body = payload as Record<string, any>;
+  const id = body.order?.id ?? body.orderId ?? body.id;
+  return typeof id === "string" && id ? id : null;
+}
 const HEADER_PILL_BASE =
-  "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[11px] font-semibold shadow-[0_1px_1px_rgba(28,25,23,0.04)] transition-[border-color,background-color,color,box-shadow,transform] duration-150 ease-out hover:-translate-y-px hover:shadow-[0_5px_12px_-8px_rgba(28,25,23,0.35)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] active:translate-y-0 motion-reduce:transition-none motion-reduce:hover:translate-y-0";
+  "inline-flex min-h-[36px] max-md:min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[11px] font-semibold shadow-[0_1px_1px_rgba(28,25,23,0.04)] transition-[border-color,background-color,color,box-shadow,transform] duration-150 ease-out hover:-translate-y-px hover:shadow-[0_5px_12px_-8px_rgba(28,25,23,0.35)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] active:translate-y-0 motion-reduce:transition-none motion-reduce:hover:translate-y-0";
 const HEADER_PILL_NEUTRAL =
   "border-[var(--color-border-strong)]/75 bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] hover:border-[var(--color-brand-primary)]/55 hover:bg-[var(--color-bg-accent-tint)] hover:text-[var(--color-brand-text)]";
 const DIET_PILL: Record<string, string> = {
@@ -68,8 +97,18 @@ export default function Home() {
   const [previewNow, setPreviewNow] = React.useState(() => Date.now());
   const [sheetDragY, setSheetDragY] = React.useState(0);
   const [sheetDragging, setSheetDragging] = React.useState(false);
+  const [orderPrefs, setOrderPrefs] = React.useState<OrderUiPrefs>(DEFAULT_ORDER_PREFS);
+  const [receiptMeta, setReceiptMeta] = React.useState<Record<string, ReceiptDisplayMeta>>({});
+  const [liveOrderStatus, setLiveOrderStatus] = React.useState<{
+    orderId: string;
+    status: string;
+    etaMinutes: number;
+  } | null>(null);
   const cancelledConfirmationsRef = React.useRef<Set<string>>(new Set());
   const ordersRef = React.useRef<OrderRecord[]>([]);
+  const userRef = React.useRef<UserProfile | null>(null);
+  const orderPrefsRef = React.useRef<OrderUiPrefs>(DEFAULT_ORDER_PREFS);
+  const trackerRef = React.useRef<HTMLDivElement | null>(null);
   const chatRef = React.useRef<ChatPanelHandle | null>(null);
   const activePreviewRef = React.useRef<OrderPreview | null>(null);
   const confirmingRef = React.useRef(false);
@@ -84,6 +123,36 @@ export default function Home() {
     ordersRef.current = orders;
   }, [orders]);
 
+  React.useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
+  React.useEffect(() => {
+    orderPrefsRef.current = orderPrefs;
+  }, [orderPrefs]);
+
+  const refreshProfile = React.useCallback(async (): Promise<UserProfile | null> => {
+    try {
+      const res = await fetch("/api/profile", { cache: "no-store" });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { user?: UserProfile };
+      if (!data?.user) return null;
+      userRef.current = data.user;
+      setUser(data.user);
+      return data.user;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const recordReceiptMeta = React.useCallback(
+    (orderId: string | null, meta: ReceiptDisplayMeta) => {
+      if (!orderId) return;
+      setReceiptMeta((prev) => ({ ...prev, [orderId]: meta }));
+    },
+    []
+  );
+
   const refreshCart = React.useCallback(async () => {
     try {
       const res = await fetch("/api/cart", { cache: "no-store" });
@@ -92,6 +161,19 @@ export default function Home() {
       // Keep last known cart.
     }
   }, []);
+
+  const handleAddressSaved = React.useCallback(
+    (address: string) => {
+      const trimmed = address.trim();
+      if (!trimmed) return;
+      userRef.current = userRef.current
+        ? { ...userRef.current, address: trimmed }
+        : userRef.current;
+      setUser((prev) => (prev ? { ...prev, address: trimmed } : prev));
+      void refreshCart();
+    },
+    [refreshCart]
+  );
 
   const refreshOrders = React.useCallback(async () => {
     try {
@@ -108,17 +190,15 @@ export default function Home() {
   React.useEffect(() => {
     (async () => {
       try {
-        const res = await fetch("/api/profile", { cache: "no-store" });
-        if (res.ok) {
-          const data = await res.json();
-          setUser(data.user as UserProfile);
+        const profile = await refreshProfile();
+        if (profile) {
           await Promise.all([refreshCart(), refreshOrders()]);
         }
       } finally {
         setLoading(false);
       }
     })();
-  }, [refreshCart, refreshOrders]);
+  }, [refreshProfile, refreshCart, refreshOrders]);
 
   // Derive the live order preview from verified tool traces and keep it valid
   // only while it is unexpired and still matches the cart hash inputs.
@@ -275,6 +355,24 @@ export default function Home() {
         return;
       }
 
+      // Web checkout gate: never confirm without a delivery address. Refresh
+      // once in case the address was just collected in chat this turn.
+      if (!userRef.current?.address?.trim()) {
+        await refreshProfile();
+      }
+      if (!userRef.current?.address?.trim()) {
+        const message =
+          "Delivery address required. Add your delivery address in Live Cart before confirming your order.";
+        setConfirmError(message);
+        if (opts.userText) {
+          appendOrderErrorMessage(opts.userText, message, "DELIVERY_ADDRESS_REQUIRED", 0);
+        }
+        return;
+      }
+
+      const prefsSnapshot = normalizeOrderPrefs(orderPrefsRef.current);
+      const addressSnapshot = userRef.current?.address?.trim() || null;
+
       confirmingRef.current = true;
       setConfirming(true);
       setConfirmError(null);
@@ -314,6 +412,10 @@ export default function Home() {
         // never fall back to preview totals/items for display.
         const trace = buildPlacedOrderTrace(data, argsSummary, durationMs);
         const receipt = trace ? receiptFromTrace(trace) : null;
+        recordReceiptMeta(receipt?.orderId ?? placedOrderIdFromPayload(data), {
+          prefs: prefsSnapshot,
+          deliveryAddress: addressSnapshot,
+        });
         const committedLines = receipt
           ? receipt.items.map(
               (item) =>
@@ -361,7 +463,7 @@ export default function Home() {
         setConfirming(false);
       }
     },
-    [appendOrderErrorMessage, refreshCart, refreshOrders]
+    [appendOrderErrorMessage, recordReceiptMeta, refreshCart, refreshOrders, refreshProfile]
   );
 
   const confirmFromChatReply = React.useCallback(
@@ -382,8 +484,27 @@ export default function Home() {
     if (trace.name === "place_order" && !trace.isError) {
       setLastCancelledOrder(null);
       setConfirmError(null);
+      // Snapshot the UI-only receipt echo + delivery address used for this
+      // committed order. If chat just collected an address server-side,
+      // refresh the profile and update the snapshot once it lands.
+      const orderId = placedOrderIdFromTrace(trace);
+      const prefsSnap = normalizeOrderPrefs(orderPrefsRef.current);
+      const addressSnap = userRef.current?.address?.trim() || null;
+      recordReceiptMeta(orderId, { prefs: prefsSnap, deliveryAddress: addressSnap });
+      if (!addressSnap) {
+        void refreshProfile().then((profile) => {
+          const fresh = profile?.address?.trim();
+          if (fresh) {
+            recordReceiptMeta(orderId, { prefs: prefsSnap, deliveryAddress: fresh });
+          }
+        });
+      }
     }
-    if (trace.name === "preview_order" && !trace.isError) setConfirmError(null);
+    if (trace.name === "preview_order" && !trace.isError) {
+      setConfirmError(null);
+      // Chat may have just persisted an address collected in conversation.
+      if (!userRef.current?.address?.trim()) void refreshProfile();
+    }
   }
 
   const handleOrderCancelled = React.useCallback(
@@ -530,8 +651,42 @@ export default function Home() {
 
   if (!user) return <AuthScreen onAuth={onAuth} />;
 
-  const activeOrder = orders.find((o) => o.status !== "DELIVERED" && o.status !== "CANCELLED");
+  const activeOrder = orders.find((o) => ACTIVE_ORDER_STATUSES.has(o.status));
   const displayedOrder = activeOrder ?? lastCancelledOrder;
+  const headerOrder = activeOrder
+    ? {
+        ...activeOrder,
+        status:
+          liveOrderStatus?.orderId === activeOrder.id
+            ? liveOrderStatus.status
+            : activeOrder.status,
+        etaMinutes:
+          liveOrderStatus?.orderId === activeOrder.id
+            ? liveOrderStatus.etaMinutes
+            : activeOrder.etaMinutes,
+      }
+    : null;
+  const liveHeaderOrder =
+    headerOrder && ACTIVE_ORDER_STATUSES.has(headerOrder.status) ? headerOrder : null;
+
+  function jumpToTracker() {
+    const target = trackerRef.current;
+    if (!target) return;
+    const reduce =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    try {
+      target.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+    } catch {
+      // scrollIntoView unavailable.
+    }
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      // Focus may be unavailable.
+    }
+  }
 
   const renderCartPanel = () => (
     <CartPanel
@@ -549,6 +704,10 @@ export default function Home() {
       }
       confirming={confirming}
       confirmError={confirmError}
+      userAddress={user.address}
+      onAddressSaved={handleAddressSaved}
+      orderPrefs={orderPrefs}
+      onOrderPrefsChange={setOrderPrefs}
     />
   );
 
@@ -563,7 +722,11 @@ export default function Home() {
             >
               <Sparkles size={15} />
             </span>
-            <span className="font-display text-lg font-bold tracking-tight text-[var(--color-brand-primary)]">
+            <span
+              className={`font-display text-lg font-bold tracking-tight text-[var(--color-brand-primary)] ${
+                liveHeaderOrder ? "max-sm:hidden" : ""
+              }`}
+            >
               Twiggy Genie
             </span>
           </span>
@@ -621,6 +784,29 @@ export default function Home() {
             </button>
           </span>
           <div className="ml-auto flex items-center gap-2">
+            {liveHeaderOrder && (
+              <button
+                type="button"
+                onClick={jumpToTracker}
+                title="Jump to live order tracker"
+                aria-label={`Active order: ${
+                  ORDER_STATUS_LABELS[liveHeaderOrder.status] ?? liveHeaderOrder.status
+                }, ETA ${formatEta(liveHeaderOrder.etaMinutes)}. Jump to live order tracker`}
+                className={`${HEADER_PILL_BASE} border-[var(--color-brand-primary)]/35 bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-text)] hover:border-[var(--color-brand-primary)]/70 hover:bg-[var(--color-bg-surface)]`}
+              >
+                <span
+                  className="status-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-brand-primary)]"
+                  aria-hidden="true"
+                />
+                <span className="whitespace-nowrap">
+                  {ORDER_STATUS_LABELS[liveHeaderOrder.status] ?? liveHeaderOrder.status}
+                  <span aria-hidden="true"> · </span>
+                  <span className="font-mono tabular-nums">
+                    {formatEta(liveHeaderOrder.etaMinutes)}
+                  </span>
+                </span>
+              </button>
+            )}
             <Button
               variant="outline"
               size="sm"
@@ -647,18 +833,32 @@ export default function Home() {
       <div className="mx-auto grid w-full max-w-[1440px] flex-1 gap-4 p-3 sm:p-4 lg:grid-cols-[minmax(0,680px)_360px] lg:justify-center lg:gap-5 lg:p-6 xl:grid-cols-[minmax(0,680px)_384px]">
         <main className="flex min-w-0 flex-col gap-4">
           {displayedOrder && (
-            <OrderTracker
-              key={displayedOrder.id}
-              orderId={displayedOrder.id}
-              createdAt={displayedOrder.createdAt}
-              initialCancelled={displayedOrder.status === "CANCELLED"}
-              onCancelled={handleOrderCancelled}
-              onDismiss={
-                displayedOrder.status === "CANCELLED"
-                  ? () => setLastCancelledOrder(null)
-                  : undefined
-              }
-            />
+            <div
+              ref={trackerRef}
+              id="live-order-tracker"
+              tabIndex={-1}
+              className="scroll-mt-[72px] outline-none"
+            >
+              <OrderTracker
+                key={displayedOrder.id}
+                orderId={displayedOrder.id}
+                createdAt={displayedOrder.createdAt}
+                initialCancelled={displayedOrder.status === "CANCELLED"}
+                onCancelled={handleOrderCancelled}
+                onStatusChange={(next) =>
+                  setLiveOrderStatus({
+                    orderId: next.orderId,
+                    status: next.status,
+                    etaMinutes: next.etaMinutes,
+                  })
+                }
+                onDismiss={
+                  displayedOrder.status === "CANCELLED"
+                    ? () => setLastCancelledOrder(null)
+                    : undefined
+                }
+              />
+            </div>
           )}
           <div className="min-h-[520px] flex-1">
             <ChatPanel
@@ -676,6 +876,10 @@ export default function Home() {
               onSetQuantity={setDishQuantity}
               onRemoveItem={removeDish}
               onConfirmReply={confirmFromChatReply}
+              orders={orders}
+              deliveryAddress={user.address}
+              orderPrefs={orderPrefs}
+              receiptMeta={receiptMeta}
             />
           </div>
         </main>
@@ -793,6 +997,7 @@ export default function Home() {
         onClose={() => setProfileOpen(false)}
         user={user}
         onUserChange={(next) => {
+          userRef.current = next;
           setUser(next);
           void refreshCart();
         }}

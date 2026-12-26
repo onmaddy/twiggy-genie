@@ -25,6 +25,8 @@ import { DishRecommendationCard, PairingCard, ToolTraceGroup } from "./ToolTrace
 import { OrderTracker } from "./OrderTracker";
 import { OrderReceiptCard } from "./OrderReceipt";
 import { postWithIdempotency } from "@/lib/http-client";
+import { inr } from "@/lib/utils";
+import type { OrderUiPrefs } from "@/lib/ui/orderPrefs";
 import {
   isConfirmReplyText,
   isHighValueConfirmReplyText,
@@ -38,9 +40,15 @@ import type {
   DishRecommendation,
   OrderCancelledInfo,
   OrderPreview,
+  OrderRecord,
   PlacedOrderReceipt,
   PriorTurnHint,
 } from "@/lib/client-types";
+
+export type ReceiptDisplayMeta = {
+  prefs: OrderUiPrefs;
+  deliveryAddress: string | null;
+};
 
 const TOOL_PHASES: Record<string, string> = {
   search_restaurants: "Searching restaurants…",
@@ -58,16 +66,50 @@ const INLINE_TOKEN_RE =
 
 let earconContext: AudioContext | null = null;
 
-/** Subtle synthesized earcon cues (no audio files / no external assets). */
-function playEarcon(kind: "cue" | "listen" | "success" | "alert") {
+/**
+ * Create/resume the shared Web Audio context from a real user gesture only
+ * (autoplay policy). Safe to call repeatedly; fails silently everywhere.
+ */
+function unlockEarcon() {
   if (typeof window === "undefined") return;
   try {
     const w = window as typeof window & { webkitAudioContext?: typeof AudioContext };
     const Ctor = w.AudioContext || w.webkitAudioContext;
     if (!Ctor) return;
     if (!earconContext) earconContext = new Ctor();
+    if (earconContext.state === "suspended") void earconContext.resume?.();
+  } catch {
+    // Audio unavailable — fail silently.
+  }
+}
+
+/**
+ * Subtle synthesized earcon cues (no audio files / no external assets).
+ * - `listen`: soft mic-open tone (played on the mic click gesture)
+ * - `success`: gentle two-note chime when place_order confirms
+ * - `alert`: subtle low tap when a guarded action is blocked/rejected
+ * - `cue`: soft cue before a spoken reply
+ * Context creation/resume only happens on a user gesture; callers also gate
+ * playback on the user's mute setting (speakReplies).
+ */
+function playEarcon(
+  kind: "cue" | "listen" | "success" | "alert",
+  opts?: { gesture?: boolean }
+) {
+  if (typeof window === "undefined") return;
+  try {
+    const w = window as typeof window & { webkitAudioContext?: typeof AudioContext };
+    const Ctor = w.AudioContext || w.webkitAudioContext;
+    if (!Ctor) return;
+    if (!earconContext) {
+      if (!opts?.gesture) return;
+      earconContext = new Ctor();
+    }
     const ctx = earconContext;
-    if (ctx.state === "suspended") void ctx.resume?.();
+    if (ctx.state === "suspended") {
+      if (!opts?.gesture) return;
+      void ctx.resume?.();
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     const start = ctx.currentTime;
@@ -473,6 +515,14 @@ export const ChatPanel = React.forwardRef<
     ) => Promise<{ ok: boolean; error?: string }>;
     onRemoveItem?: (dishId: string) => Promise<{ ok: boolean; error?: string }>;
     onConfirmReply?: (text: string) => Promise<void> | void;
+    /** Recent orders from /api/orders for the 1-tap Order Again strip. */
+    orders?: OrderRecord[];
+    /** Saved delivery address fallback (used on receipts). */
+    deliveryAddress?: string | null;
+    /** UI-only preferences echoed on receipts (never sent to backend/LLM). */
+    orderPrefs?: OrderUiPrefs | null;
+    /** Per-order pref/address snapshots captured when an order is placed. */
+    receiptMeta?: Record<string, ReceiptDisplayMeta>;
   }
 >(function ChatPanel(
   {
@@ -489,16 +539,22 @@ export const ChatPanel = React.forwardRef<
     onSetQuantity,
     onRemoveItem,
     onConfirmReply,
+    orders = [],
+    deliveryAddress = null,
+    orderPrefs = null,
+    receiptMeta,
   },
   ref
 ) {
   const [draft, setDraft] = React.useState("");
   const [listening, setListening] = React.useState(false);
   const [speakReplies, setSpeakReplies] = React.useState(false);
+  const speakRepliesRef = React.useRef(false);
   const [speechSupported, setSpeechSupported] = React.useState(false);
   const [ttsSupported, setTtsSupported] = React.useState(false);
   const [showTraces, setShowTraces] = React.useState(false);
   const [phase, setPhase] = React.useState<string | null>(null);
+  const [recentOrders, setRecentOrders] = React.useState<OrderRecord[]>(orders);
 
   type ActiveRun = {
     token: number;
@@ -511,6 +567,7 @@ export const ChatPanel = React.forwardRef<
   const recognitionRef = React.useRef<any>(null);
   const bottomRef = React.useRef<HTMLDivElement | null>(null);
   const nearBottomRef = React.useRef(true);
+  const seenPlacedOrdersRef = React.useRef<Set<string> | null>(null);
   const messagesRef = React.useRef(messages);
   const activeRunRef = React.useRef<ActiveRun | null>(null);
   const runSeqRef = React.useRef(0);
@@ -527,7 +584,77 @@ export const ChatPanel = React.forwardRef<
 
   React.useEffect(() => {
     messagesRef.current = messages;
+    speakRepliesRef.current = speakReplies;
+  }, [messages, speakReplies]);
+
+  React.useEffect(() => {
+    setRecentOrders(orders);
+  }, [orders]);
+
+  // Gentle order-confirmed chime for both chat-streamed place_order traces and
+  // client-confirmed receipts (one cue per committed order, mute-respecting).
+  React.useEffect(() => {
+    const orderIds: string[] = [];
+    for (const m of messages) {
+      for (const t of m.traces ?? []) {
+        if (t.name !== "place_order" || t.isError) continue;
+        const receipt = receiptFromTrace(t);
+        if (receipt?.orderId) orderIds.push(receipt.orderId);
+      }
+    }
+    if (seenPlacedOrdersRef.current === null) {
+      seenPlacedOrdersRef.current = new Set(orderIds);
+      return;
+    }
+    let fresh = false;
+    for (const id of orderIds) {
+      if (!seenPlacedOrdersRef.current.has(id)) {
+        seenPlacedOrdersRef.current.add(id);
+        fresh = true;
+      }
+    }
+    if (fresh && speakRepliesRef.current) playEarcon("success");
   }, [messages]);
+
+  // Refresh recent orders from the existing /api/orders endpoint whenever the
+  // empty welcome state is showing so the Order Again strip stays current.
+  React.useEffect(() => {
+    if (messages.length > 0) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/orders", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as { orders?: OrderRecord[] };
+        if (!cancelled && Array.isArray(data?.orders)) {
+          setRecentOrders(data.orders);
+        }
+      } catch {
+        // Keep existing orders on network error.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [messages.length]);
+
+  const orderAgainOrders = React.useMemo(() => {
+    const seen = new Set<string>();
+    const out: OrderRecord[] = [];
+    for (const order of recentOrders) {
+      if (!order || order.status === "CANCELLED") continue;
+      const items = Array.isArray(order.itemsSnapshot) ? order.itemsSnapshot : [];
+      if (!items.length) continue;
+      const signature = `${order.restaurantId}|${items
+        .map((item) => `${item.dishId}:${item.quantity}`)
+        .join(",")}`;
+      if (seen.has(signature)) continue;
+      seen.add(signature);
+      out.push(order);
+      if (out.length >= 2) break;
+    }
+    return out;
+  }, [recentOrders]);
 
   const applyMessages = React.useCallback(
     (updater: (prev: ChatMessage[]) => ChatMessage[]) => {
@@ -682,9 +809,10 @@ export const ChatPanel = React.forwardRef<
           )
         );
         onToolComplete(trace);
-        if (speakReplies) {
-          if (trace.isError) playEarcon("alert");
-          else if (trace.name === "place_order") playEarcon("success");
+        // Respect the user's mute setting (speakReplies) and only play once
+        // the Web Audio context was unlocked by a real user gesture.
+        if (speakRepliesRef.current && trace.isError) {
+          playEarcon("alert");
         }
         const nextPhase = trace.errorCode
           ? "Reviewing guardrail…"
@@ -1001,9 +1129,25 @@ export const ChatPanel = React.forwardRef<
     try {
       rec.start();
       setListening(true);
-      playEarcon("listen");
+      if (speakRepliesRef.current) playEarcon("listen", { gesture: true });
     } catch {
       setListening(false);
+    }
+  }
+
+  function toggleSpeakReplies() {
+    const next = !speakReplies;
+    speakRepliesRef.current = next;
+    setSpeakReplies(next);
+    try {
+      if (!next) window.speechSynthesis?.cancel();
+    } catch {
+      // Ignore unavailable speechSynthesis.
+    }
+    if (next) {
+      // Unlock Web Audio on this user gesture and acknowledge with a soft cue.
+      unlockEarcon();
+      playEarcon("cue", { gesture: true });
     }
   }
 
@@ -1026,7 +1170,7 @@ export const ChatPanel = React.forwardRef<
     if (w.__tgLastSpoken === id) return;
     w.__tgLastSpoken = id;
     try {
-      playEarcon("cue");
+      if (speakRepliesRef.current) playEarcon("cue");
       window.speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(spoken);
       u.lang = /[\u0900-\u097F]/.test(spoken) ? "hi-IN" : "en-IN";
@@ -1052,6 +1196,22 @@ export const ChatPanel = React.forwardRef<
     for (const item of cart?.items ?? []) map.set(item.dishId, item.quantity);
     return map;
   }, [cart]);
+
+  function orderAgainSummary(order: OrderRecord): string {
+    const items = Array.isArray(order.itemsSnapshot) ? order.itemsSnapshot : [];
+    const parts = items
+      .slice(0, 3)
+      .map((item) => `${item.quantity > 1 ? `${item.quantity}× ` : ""}${item.name}`);
+    const extra = items.length > 3 ? ` +${items.length - 3} more` : "";
+    return `${parts.join(", ")}${extra}`;
+  }
+
+  function orderAgainPrompt(order: OrderRecord): string {
+    const restaurant =
+      order.restaurantName?.trim() || order.restaurantId || "my previous restaurant";
+    const summary = orderAgainSummary(order);
+    return `Reorder from ${restaurant}: ${summary}. Please check my diet and allergens on the live menu before adding anything to my cart.`;
+  }
 
   return (
     <Card
@@ -1138,6 +1298,56 @@ export const ChatPanel = React.forwardRef<
               Pick a craving or describe a cuisine, dish, spice level, budget, or ETA. Every item is
               checked against your diet and allergens before it reaches your cart.
             </p>
+
+            {orderAgainOrders.length > 0 && (
+              <div className="mt-4" aria-label="Order Again">
+                <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--color-text-muted)]">
+                  <RotateCcw
+                    size={11}
+                    className="text-[var(--color-brand-primary)]"
+                    aria-hidden="true"
+                  />
+                  Order Again
+                </p>
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                  {orderAgainOrders.map((order) => {
+                    const restaurant =
+                      order.restaurantName?.trim() || order.restaurantId || "Previous order";
+                    const summary = orderAgainSummary(order);
+                    return (
+                      <button
+                        key={order.id}
+                        type="button"
+                        onClick={() => send(orderAgainPrompt(order))}
+                        disabled={streaming || confirming}
+                        title={`Reorder from ${restaurant}: ${summary}`}
+                        className="group flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-[var(--radius-card)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-3 py-2.5 text-left shadow-[0_1px_2px_rgba(28,25,23,0.03)] transition-[transform,border-color,box-shadow] duration-150 ease-out hover:-translate-y-px hover:border-[var(--color-brand-primary)]/45 hover:shadow-[0_10px_22px_-18px_rgba(28,25,23,0.35)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] active:translate-y-0 disabled:cursor-not-allowed disabled:opacity-60 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
+                      >
+                        <span
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-primary)]"
+                          aria-hidden="true"
+                        >
+                          <RotateCcw size={14} />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center justify-between gap-2">
+                            <span className="truncate text-[13px] font-semibold leading-snug text-[var(--color-text-primary)]">
+                              {restaurant}
+                            </span>
+                            <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-[var(--color-brand-text)]">
+                              {inr(order.totalAmount)}
+                            </span>
+                          </span>
+                          <span className="mt-0.5 block truncate text-[11px] leading-snug text-[var(--color-text-muted)]">
+                            {summary}
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="mt-4">
               <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--color-text-muted)]">
@@ -1380,7 +1590,15 @@ export const ChatPanel = React.forwardRef<
                       ))}
                     </div>
                   )}
-                  {receipt && <OrderReceiptCard receipt={receipt} />}
+                  {receipt && (
+                    <OrderReceiptCard
+                      receipt={receipt}
+                      deliveryAddress={
+                        receiptMeta?.[receipt.orderId]?.deliveryAddress ?? deliveryAddress
+                      }
+                      prefs={receiptMeta?.[receipt.orderId]?.prefs ?? orderPrefs ?? null}
+                    />
+                  )}
                   {showTraces && m.traces && m.traces.length > 0 && (
                     <ToolTraceGroup traces={m.traces} />
                   )}
@@ -1453,7 +1671,7 @@ export const ChatPanel = React.forwardRef<
               variant={speakReplies ? "secondary" : "ghost"}
               size="sm"
               className="shrink-0 rounded-full"
-              onClick={() => setSpeakReplies((v) => !v)}
+              onClick={toggleSpeakReplies}
               aria-label={speakReplies ? "Mute spoken replies" : "Speak replies"}
               title={speakReplies ? "Mute replies" : "Speak replies"}
             >

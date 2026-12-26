@@ -24,12 +24,15 @@ export function OrderTracker({
   createdAt,
   initialCancelled = false,
   onCancelled,
+  onStatusChange,
   onDismiss,
 }: {
   orderId: string;
   createdAt?: string;
   initialCancelled?: boolean;
   onCancelled?: (info: OrderCancelledInfo) => void;
+  /** Fired on every live SSE status update (used for the header mini pill). */
+  onStatusChange?: (status: OrderStreamStatus) => void;
   onDismiss?: () => void;
 }) {
   const [status, setStatus] = React.useState<OrderStreamStatus | null>(null);
@@ -38,6 +41,7 @@ export function OrderTracker({
   const [now, setNow] = React.useState(() => Date.now());
   const mountAtRef = React.useRef(Date.now());
   const onCancelledRef = React.useRef(onCancelled);
+  const onStatusChangeRef = React.useRef(onStatusChange);
   const notifiedCancelRef = React.useRef(false);
 
   const graceDeadline = React.useMemo(() => {
@@ -54,6 +58,10 @@ export function OrderTracker({
   React.useEffect(() => {
     onCancelledRef.current = onCancelled;
   }, [onCancelled]);
+
+  React.useEffect(() => {
+    onStatusChangeRef.current = onStatusChange;
+  }, [onStatusChange]);
 
   const notifyCancelled = React.useCallback(
     (info: OrderCancelledInfo) => {
@@ -88,6 +96,7 @@ export function OrderTracker({
         }
         if (data.type === "status") {
           const next = data as OrderStreamStatus;
+          onStatusChangeRef.current?.(next);
           setStatus((prev) =>
             prev?.status === "CANCELLED" || prev?.status === "DELIVERED" ? prev : next
           );

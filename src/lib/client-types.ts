@@ -100,6 +100,7 @@ export type ChatMessage = {
 export type OrderRecord = {
   id: string;
   restaurantId: string;
+  restaurantName?: string | null;
   status: string;
   totalAmount: number;
   etaMinutes: number;

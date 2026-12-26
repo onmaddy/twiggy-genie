@@ -121,7 +121,7 @@ export async function buildAgentContext(user: TGUser): Promise<string> {
     ...cartLines,
     `subtotal: ${inr(cart.totalAmount)}`,
     `eta_minutes: ${cart.etaMinutes}`,
-    `delivery_address: ${user.address ?? "Address on file in your profile"}`,
+    `delivery_address: ${user.address?.trim() || "Delivery address required"}`,
     `requires_high_value_confirm: ${cart.totalAmount > 2000}`,
     pending[0]
       ? `pending_confirmation_id: ${pending[0].confirmationId} (expires ${pending[0].expiresAt.toISOString()})`
