@@ -49,6 +49,97 @@ export type DishRecommendation = {
   restaurantName?: string;
 };
 
+export type GroupOrderStatus = "OPEN" | "LOCKED" | "MERGED" | "CANCELLED";
+
+export type GroupOrderMenuItem = {
+  id: string;
+  restaurantId: string;
+  name: string;
+  vegType: string;
+  jainFriendly: boolean;
+  spiceLevel: number;
+  allergens: string[];
+  price: number;
+  prepMinutes: number;
+  rating: number;
+};
+
+export type GroupOrderLineItem = {
+  id: string;
+  participantName: string;
+  dishId: string;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  lineTotal: number;
+  vegType: string;
+  jainFriendly: boolean;
+  spiceLevel: number;
+  allergens: string[];
+  prepMinutes: number;
+  createdAt: string;
+};
+
+export type GroupOrderParticipant = {
+  participantName: string;
+  itemCount: number;
+  subtotal: number;
+  items: GroupOrderLineItem[];
+};
+
+export type GroupOrderView = {
+  groupOrder: {
+    id: string;
+    code: string;
+    hostName: string;
+    restaurantId: string;
+    status: GroupOrderStatus;
+    createdAt: string;
+    expiresAt: string;
+    isExpired: boolean;
+  };
+  restaurant: {
+    id: string;
+    name: string;
+    city: string;
+    cuisine: string;
+    description: string;
+    rating: number;
+    openHours: string;
+    priceBand: number;
+    isOpen: boolean;
+    etaMinutes: number;
+  };
+  menu: GroupOrderMenuItem[];
+  items: GroupOrderLineItem[];
+  perPerson: GroupOrderParticipant[];
+  participantCount: number;
+  totalItems: number;
+  grandTotal: number;
+  etaMinutes: number;
+};
+
+export type GroupOrderMergedItem = {
+  id: string;
+  participantName: string;
+  dishId: string;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  lineTotal: number;
+};
+
+export type GroupOrderBlockedItem = GroupOrderMergedItem & {
+  code: string;
+  reason: string;
+};
+
+export type GroupOrderMergeResponse = GroupOrderView & {
+  mergedItems: GroupOrderMergedItem[];
+  blockedItems: GroupOrderBlockedItem[];
+  cart: CartState;
+};
+
 export type ChatToolTrace = {
   name: string;
   argsSummary: string;

@@ -147,3 +147,44 @@ export const injectionAlerts = pgTable("injection_alerts", {
   filteredClauses: integer("filtered_clauses").notNull().default(1),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
+
+export type GroupOrderStatus = "OPEN" | "LOCKED" | "MERGED" | "CANCELLED";
+
+export const groupOrders = pgTable("group_orders", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  code: text("code").notNull().unique(),
+  hostUserId: uuid("host_user_id")
+    .notNull()
+    .references(() => users.id),
+  restaurantId: text("restaurant_id")
+    .notNull()
+    .references(() => restaurants.id),
+  hostName: text("host_name").notNull(),
+  status: text("status").$type<GroupOrderStatus>().notNull().default("OPEN"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  expiresAt: timestamp("expires_at").notNull(),
+});
+
+export const groupOrderItems = pgTable(
+  "group_order_items",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    groupOrderId: uuid("group_order_id")
+      .notNull()
+      .references(() => groupOrders.id, { onDelete: "cascade" }),
+    participantName: text("participant_name").notNull(),
+    dishId: text("dish_id")
+      .notNull()
+      .references(() => dishes.id),
+    quantity: integer("quantity").notNull(),
+    unitPrice: integer("unit_price").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => ({
+    unq: unique("group_order_items_participant_dish_unique").on(
+      t.groupOrderId,
+      t.participantName,
+      t.dishId
+    ),
+  })
+);

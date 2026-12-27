@@ -21,6 +21,7 @@ import {
 import { Button, Card, Input, Label, Pill } from "@/components/ui/primitives";
 import { DishThumb } from "./DishThumb";
 import { FssaiMark } from "./FssaiMark";
+import { GroupOrderHostPanel } from "./GroupOrderHostPanel";
 import {
   AddressFields,
   DELIVERY_ADDRESS_REQUIRED,
@@ -454,6 +455,11 @@ export function CartPanel({
           </div>
 
           <div className="thin-scrollbar flex-1 overflow-y-auto">
+            <GroupOrderHostPanel
+              restaurantId={cart.restaurant?.id ?? cart.cart?.restaurantId ?? null}
+              disabled={confirming}
+              onCartChanged={onRefresh}
+            />
             <div
               className="border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] px-4 py-3"
               aria-label="Delivery fee indicator"

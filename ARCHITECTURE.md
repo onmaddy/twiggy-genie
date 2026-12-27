@@ -13,6 +13,7 @@
       POST /api/chat (SSE)                                 POST /mcp (Streamable HTTP)
       POST /api/eval/token                                 Authorization: Bearer <eval JWT>
       GET  /api/orders/:id/stream (SSE)                    serverInfo.name = "twiggy-genie"
+      /api/group-orders/*  +  /group/[code] (Group Order)
                  |                                                  |
                  v                                                  v
       +----------------------+                        +---------------------------+
@@ -54,6 +55,7 @@
                                | carts/cart_items              |
                                | order_confirmations/orders    |
                                | injection_alerts              |
+                               | group_orders/group_order_items|
                                +-------------------------------+
 ```
 
@@ -69,8 +71,10 @@ All three server entrypoints (`src/app/api/chat/route.ts`, `src/app/api/orders/[
 - `order_confirmations` — single-use confirmation token (`confirmation_id` UUID PK), `user_id`, `cart_hash`, total, high-value flag, `expires_at` (DB-clock TTL), `used_at`.
 - `orders` — placed order bound to `confirmation_id` (unique), item snapshot JSON, total/ETA/status/timestamps.
 - `injection_alerts` — audit rows for filtered prompt-injection directives: `id`, `user_id`, `restaurant_id`, `source`, `reason`, `filtered_clauses`, `created_at`, with `injection_alerts_user_id_idx` and `injection_alerts_created_at_idx`.
+- `group_orders` — host-owned Group Order session: `id` UUID PK, `code` unique 10-char URL-safe token, `host_user_id` FK `users.id`, `restaurant_id` FK `restaurants.id`, `host_name`, `status` (`OPEN | LOCKED | MERGED | CANCELLED`), `created_at`, `expires_at` (2h).
+- `group_order_items` — participant dish picks: `id` UUID PK, `group_order_id` FK `group_orders.id` `ON DELETE CASCADE`, `participant_name`, `dish_id` FK `dishes.id`, `quantity` (1–10), `unit_price` (authoritative DB `dishes.price` at add/update time), `created_at`; unique `(group_order_id, participant_name, dish_id)` so a participant updates their own line in place.
 
-ID contract preserved: restaurants/dishes keep exact dataset IDs. On PG 18.7, `sql/001_post_schema_pg18.sql` idempotently creates `injection_alerts` and adds `cart_items_cart_id_dish_id_unique` via a guarded `pg_constraint` check, avoiding `drizzle-kit push` `42P16` failures.
+ID contract preserved: restaurants/dishes keep exact dataset IDs. On PG 18.7, `sql/001_post_schema_pg18.sql` idempotently creates `injection_alerts` and adds `cart_items_cart_id_dish_id_unique` via a guarded `pg_constraint` check, avoiding `drizzle-kit push` `42P16` failures. `sql/002_group_orders.sql` additively (and idempotently) creates `group_orders`, `group_order_items`, and `group_order_items_group_order_id_idx` without touching existing tables/columns.
 
 ## 3) Why confirmation safety lives in backend code
 
@@ -131,3 +135,17 @@ The agent (`src/lib/agent/systemPrompt.ts`) acts immediately when intent is acti
   - Groq empty-completion retry once with `max_completion_tokens=3200` and no `reasoning_format`.
   - **Post-Run-4:** `MAX_BACKOFF_MS` `8_000 -> 10_000`, `MAX_TOTAL_429_WAIT_MS` `10_000 -> 12_000` so Groq's ~8.3s `Retry-After` (Run 4 intent 13: 8.3325s, retried ~0.33s early under the old 8s cap) fits without early retry. Run 4 was not re-run after this bump; `TRAPS_ONLY=1` stayed 8/8.
 - **Next.js security patch installed** (Step 2): `next@15.5.31`, `react@19.0.9`, `react-dom@19.0.9` (matching React 19.0 minor line) address CVE-2025-66478 / React2Shell CVE-2025-55182 and related Dec 2026 advisories, plus CVE-2025-29927; `npx fix-react2shell-next --dry-run` reported no vulnerable packages. Verified after upgrade: `npx tsc --noEmit`, `npm run build`, `TRAPS_ONLY=1 npm run eval` 8/8, `npx tsx scripts/smoke_check.ts` 13/13 (local `next start -p 3004`), with exact 8 MCP tools, `twiggy-genie`, and `maxPrice` 1–4 band unchanged.
+
+## 10) Live Bonus Features (all 4 shipped in v1)
+
+- **Hinglish:** chat accepts Hinglish prompts/replies; allergen synonyms (`moongfali`, etc.) are canonicalized in `guardrails.ts` and diet/allergen/closed/high-value checks stay backend-enforced.
+- **IST / Open-Meteo weather:** IST clock + Open-Meteo forecast (CC BY 4.0) with 3s timeout, 15m cache, and graceful fallback.
+- **Voice ordering:** browser Web Speech API (`SpeechRecognition` / `webkitSpeechRecognition` / `speechSynthesis`) with `speechSupported`/`ttsSupported` feature detection and graceful fallback; voice input goes through the same `/api/chat` and backend guardrails.
+- **Group Orders (DB-backed):**
+  - UI: host controls in `CartPanel.tsx` via `GroupOrderHostPanel.tsx` (create from current cart restaurant, copy invite link with "Copied!" feedback, live participant count + per-person breakdown polling `GET` every 3s, "Merge Group to Cart" syncs safe items into the live cart, shows blocked items + reasons, then normal preview/checkout). Friend page `src/app/group/[code]/page.tsx` (`GroupOrderClient.tsx`) saves the participant name in `sessionStorage`, renders the full menu with `DishThumb`/`FssaiMark`/spice level and +/- steppers, and shows the live "Who Ordered What" per-person split (polling every 3s while `OPEN`).
+  - API/service: `src/lib/commerce/groupOrders.ts` + `src/app/api/group-orders/route.ts`, `[code]/route.ts`, `[code]/items/route.ts`, `[code]/items/[itemId]/route.ts`, `[code]/merge/route.ts`.
+    - `POST /api/group-orders` requires `getAuthUser` (401 otherwise), resolves the host's cart restaurant (or provided open `restaurantId`), inserts an `OPEN` group order with 2h expiry and seeds the host's matching cart items as host entries, returning `{ code, shareUrl, groupOrder }`.
+    - `GET /api/group-orders/[code]` is public by unguessable 10-char code and returns group info, restaurant details (open state, ETA), full menu, items, per-person subtotals, and grand total.
+    - `POST /api/group-orders/[code]/items` rejects non-`OPEN`/expired groups, closed restaurants, foreign dishes, empty names, and quantities outside 1–10; inserts/updates using DB `dishes.price` (client price is never trusted). `DELETE /api/group-orders/[code]/items/[itemId]` removes an item while `OPEN`.
+    - `POST /api/group-orders/[code]/merge` requires `getAuthUser` (401) and host ownership (403); runs inside a DB transaction, applies the same diet/allergen/closed-restaurant checks as cart add, merges safe items into the host cart, returns `mergedItems` + `blockedItems` with structured reasons, marks the group `MERGED`, and leaves checkout to the unchanged `preview_order` -> `place_order` path (address gate + >₹2,000 double-confirm intact).
+  - Failover copy: `ChatPanel.tsx` shows calm customer copy ("Just a moment…") on fallback meta events; fallback telemetry (`fallbackFrom`/`fallbackTo`/reason/status) renders only when Developer Traces are open (`?debug=1` or the toggle).

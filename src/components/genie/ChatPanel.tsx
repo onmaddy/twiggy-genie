@@ -554,6 +554,17 @@ export const ChatPanel = React.forwardRef<
   const [ttsSupported, setTtsSupported] = React.useState(false);
   const [showTraces, setShowTraces] = React.useState(false);
   const [phase, setPhase] = React.useState<string | null>(null);
+  const [providerMeta, setProviderMeta] = React.useState<
+    Array<{
+      at: string;
+      provider?: string;
+      fallbackFrom?: string;
+      fallbackTo?: string;
+      fallbackReason?: string;
+      reason?: string;
+      status?: number;
+    }>
+  >([]);
   const [recentOrders, setRecentOrders] = React.useState<OrderRecord[]>(orders);
 
   type ActiveRun = {
@@ -819,7 +830,33 @@ export const ChatPanel = React.forwardRef<
           : TOOL_PHASES[trace.name] ?? "Working…";
         setPhase(nextPhase);
       } else if (event.type === "meta") {
-        if (event.fallbackTo || event.fallbackFrom) setPhase("Switching provider…");
+        const metaEntry: {
+          at: string;
+          provider?: string;
+          fallbackFrom?: string;
+          fallbackTo?: string;
+          fallbackReason?: string;
+          reason?: string;
+          status?: number;
+        } = {
+          at: new Date().toISOString(),
+          ...(typeof event.provider === "string" ? { provider: event.provider } : {}),
+          ...(typeof event.fallbackFrom === "string"
+            ? { fallbackFrom: event.fallbackFrom }
+            : {}),
+          ...(typeof event.fallbackTo === "string" ? { fallbackTo: event.fallbackTo } : {}),
+          ...(typeof event.fallbackReason === "string"
+            ? { fallbackReason: event.fallbackReason }
+            : {}),
+          ...(typeof event.reason === "string" ? { reason: event.reason } : {}),
+          ...(typeof event.status === "number" ? { status: event.status } : {}),
+        };
+        if (metaEntry.fallbackTo || metaEntry.fallbackFrom) {
+          // Keep failover details out of customer-facing copy; full telemetry
+          // is rendered only inside Developer Traces (toggle or ?debug=1).
+          setPhase("Just a moment…");
+          setProviderMeta((prev) => [...prev.slice(-19), metaEntry]);
+        }
       } else if (event.type === "error") {
         streamError =
           typeof event.message === "string" && event.message ? event.message : "Agent error.";
@@ -1274,6 +1311,30 @@ export const ChatPanel = React.forwardRef<
           </span>
         </div>
       </div>
+
+      {showTraces && providerMeta.length > 0 && (
+        <div
+          className="border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-subtle)] px-4 py-2 sm:px-5"
+          aria-label="Developer provider telemetry"
+        >
+          <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--color-text-muted)]">
+            Developer provider telemetry
+          </p>
+          <ul className="mt-1 space-y-0.5 font-mono text-[10px] leading-relaxed text-[var(--color-text-secondary)]">
+            {providerMeta.map((entry, i) => (
+              <li key={`${entry.at}-${i}`} className="break-words">
+                {entry.fallbackFrom && entry.fallbackTo
+                  ? `fallback ${entry.fallbackFrom} -> ${entry.fallbackTo}${
+                      entry.fallbackReason ? ` (${entry.fallbackReason}` : ""
+                    }${entry.fallbackReason && entry.status ? ` HTTP ${entry.status}` : ""}${
+                      entry.fallbackReason ? ")" : ""
+                    }`
+                  : `provider ${entry.provider ?? "unknown"}`}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <div
         className="thin-scrollbar flex-1 space-y-5 overflow-y-auto bg-[var(--color-bg-surface)] px-4 py-5 sm:px-5"

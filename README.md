@@ -4,9 +4,9 @@ Twiggy Genie is a single Next.js App Router app that serves both the Genie web c
 
 - **Repo:** https://github.com/onmaddy/twiggy-genie
 - **Live URL:** replace `<LIVE_URL>` with the production Vercel URL after deploy (no live URL is claimed yet).
-- **MCP Inspector screenshot (placeholder):** save the cropped live capture as `docs/mcp-inspector.png` after deploy.
+- **MCP Inspector screenshot (placeholder):** `docs/mcp-inspector.png` is **not checked in yet** (the `docs/` directory does not exist); save the cropped live capture there after deploy. The image below is a placeholder reference, not a fabricated capture.
 
-![Live MCP Inspector screenshot placeholder](docs/mcp-inspector.png)
+![Live MCP Inspector screenshot placeholder — add docs/mcp-inspector.png after deploy](docs/mcp-inspector.png)
 
 ## Stack (locked)
 - Next.js App Router (TypeScript) — UI + API + MCP on one URL (`next@15.5.31`, `react@19.0.9`, `react-dom@19.0.9`)
@@ -46,6 +46,9 @@ npx drizzle-kit push
 # PG 18.7 workaround (drizzle-kit push may fail with 42P16 on the cart_items unique constraint):
 # Run the idempotent post-schema SQL after tables exist:
 psql "$DATABASE_URL" -f sql/001_post_schema_pg18.sql
+
+# Group Orders tables (additive, idempotent; also safe to re-run):
+psql "$DATABASE_URL" -f sql/002_group_orders.sql
 ```
 
 4. Seed dataset + demo users (if needed by your local DB)
@@ -62,7 +65,7 @@ npm run build && npm run start
 ```
 
 ### PG 18.7 note
-`sql/001_post_schema_pg18.sql` is idempotent and safe for fresh Neon/Supabase/Railway Postgres provisioning. It creates `injection_alerts` if missing and adds `cart_items_cart_id_dish_id_unique` using a guarded `pg_constraint` check to avoid PG 18.7 `drizzle-kit push` 42P16 failures.
+`sql/001_post_schema_pg18.sql` is idempotent and safe for fresh Neon/Supabase/Railway Postgres provisioning. It creates `injection_alerts` if missing and adds `cart_items_cart_id_dish_id_unique` using a guarded `pg_constraint` check to avoid PG 18.7 `drizzle-kit push` 42P16 failures. `sql/002_group_orders.sql` is also idempotent and adds only the new `group_orders` and `group_order_items` tables plus an index (no existing table or column is altered).
 
 ## Grading Contract (unchanged)
 
@@ -139,7 +142,14 @@ All external clients connect to the same `/mcp` endpoint exposing the exact 8 to
 | Bonus: Hinglish | Done | Hinglish replies supported; deterministic allergen synonyms enforced (`moongfali` etc.) |
 | Bonus: IST/Open-Meteo weather | Done | Open-Meteo forecast API (CC BY 4.0 credit: https://open-meteo.com/), IST time-of-day context |
 | Bonus: Voice ordering | Done | Browser Web Speech API STT/TTS (`SpeechRecognition`/`speechSynthesis`) with feature detection + graceful fallback |
-| Bonus: Group Orders | Roadmap / not built | Not implemented (no group cart/split-bill flow); honestly out of scope for this submission |
+| Bonus: Group Orders | Done | DB-backed shared link `/group/[code]`; friends join with a name (sessionStorage) and add dishes with live 3s polling + per-person split; host copies invite link, watches live totals, and merges safe items into their real cart (diet/allergen blockers reported with reasons) before normal guarded preview/place_order checkout |
+
+### Live Bonus Features (v1)
+- **Hinglish:** chat accepts and replies in Hinglish; deterministic allergen synonym canonicalization (e.g. `moongfali` -> peanut) stays in backend TypeScript.
+- **IST / Open-Meteo weather:** IST clock + Open-Meteo forecast (CC BY 4.0) with 3s timeout, 15m cache, and graceful fallback.
+- **Voice ordering:** browser Web Speech API STT/TTS (`SpeechRecognition` / `webkitSpeechRecognition` / `speechSynthesis`) with feature detection and graceful fallback; voice never bypasses backend guardrails.
+- **Group Orders:** `POST /api/group-orders` (auth required, seeds host cart items, returns `{ code, shareUrl, groupOrder }`), public `GET /api/group-orders/[code]` (menu + live items + per-person subtotals + grand total), `POST /api/group-orders/[code]/items` and `DELETE /api/group-orders/[code]/items/[itemId]` (OPEN, unexpired, restaurant open, dish belongs to restaurant, quantity 1–10, DB `dishes.price` authoritative), and host-only `POST /api/group-orders/[code]/merge` (401/403 enforced; merges safe items into the host cart and returns `mergedItems` + `blockedItems` with reasons, then marks the group `MERGED`). Host checkout still flows through the unchanged `preview_order` -> `place_order` guardrails (address gate, >₹2,000 double-confirm). Group codes are 10-char URL-safe random tokens with a 2-hour expiry. SQL: `sql/002_group_orders.sql`.
+- **Customer-facing failover copy:** provider failover events show calm status copy ("Just a moment…") in the customer UI; fallback telemetry (`fallbackFrom`/`fallbackTo`/reason/status) is rendered only inside Developer Traces (`?debug=1` or the toggle).
 
 ## Eval Results (exact, read from disk)
 
@@ -195,7 +205,7 @@ Latest local result after the upgrade: **13/13 passed**, including `POST /api/ev
 > Not implemented in this v1 submission; listed for clarity and continuity.
 
 - **OTP auth (phone/email):** add `POST /api/auth/otp/request` to generate a 6-digit code stored only as a hash with a short TTL (e.g. 5 minutes), rate-limited per destination/IP; add `POST /api/auth/otp/verify` to check the hash with strict attempt limits before issuing the same HTTP-only JWT session cookie. Existing email/password auth, JWT cookies, and `POST /api/eval/token` remain unchanged.
-- **Group orders:** shared cart/split-bill flow (currently out of scope).
+- **Group order payments:** real UPI/wallet settlement between participants (v1 tracks itemized per-person subtotals and merges into the host's cart; the host pays through the normal checkout).
 - **Wallet payments:** wallet balance/transactions are not modeled today; the header Budget chip reflects only the real profile `defaultBudget`.
 
 ## Attribution
