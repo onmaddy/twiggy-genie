@@ -233,6 +233,7 @@ export function DishRecommendationCard({
   dish,
   disabled,
   cartQuantity = 0,
+  showRestaurant = false,
   onAddDish,
   onSetQuantity,
   onRemoveItem,
@@ -240,6 +241,7 @@ export function DishRecommendationCard({
   dish: DishRecommendation;
   disabled?: boolean;
   cartQuantity?: number;
+  showRestaurant?: boolean;
   onAddDish?: (dishId: string) => Promise<CartMutationOutcome>;
   onSetQuantity?: (dishId: string, quantity: number) => Promise<CartMutationOutcome>;
   onRemoveItem?: (dishId: string) => Promise<CartMutationOutcome>;
@@ -294,6 +296,11 @@ export function DishRecommendationCard({
             <p className="line-clamp-2 text-sm font-semibold leading-snug text-[var(--color-text-primary)]">
               {dish.name}
             </p>
+            {showRestaurant && dish.restaurantName && (
+              <p className="mt-0.5 line-clamp-1 text-[11px] font-medium text-[var(--color-text-muted)]">
+                {dish.restaurantName}
+              </p>
+            )}
             <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
               {dish.vegType && (
                 <FssaiMark

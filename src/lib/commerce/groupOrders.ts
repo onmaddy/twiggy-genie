@@ -19,6 +19,12 @@ import {
 import { calculateDistance, calculateETA } from "./search";
 import type { TGUser } from "./service";
 import { getCartPayload, type CartPayload } from "./cartView";
+import { buildMenuGroups, type MenuBaseGroup } from "./menuGrouping";
+import {
+  normalizeGroupOrderParticipantName,
+  normalizeGroupOrderView,
+} from "./groupOrderSync";
+import type { GroupOrderView as ClientGroupOrderView } from "@/lib/client-types";
 
 const GROUP_CODE_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -56,6 +62,19 @@ export type GroupOrderParticipant = {
   items: GroupOrderItemView[];
 };
 
+export type GroupOrderMenuItemView = {
+  id: string;
+  restaurantId: string;
+  name: string;
+  vegType: string;
+  jainFriendly: boolean;
+  spiceLevel: number;
+  allergens: string[];
+  price: number;
+  prepMinutes: number;
+  rating: number;
+};
+
 export type GroupOrderView = {
   groupOrder: {
     id: string;
@@ -79,18 +98,9 @@ export type GroupOrderView = {
     isOpen: boolean;
     etaMinutes: number;
   };
-  menu: Array<{
-    id: string;
-    restaurantId: string;
-    name: string;
-    vegType: string;
-    jainFriendly: boolean;
-    spiceLevel: number;
-    allergens: string[];
-    price: number;
-    prepMinutes: number;
-    rating: number;
-  }>;
+  menu: GroupOrderMenuItemView[];
+  /** Canonical base-dish groups with size/variant options. */
+  menuGroups: MenuBaseGroup<GroupOrderMenuItemView>[];
   items: GroupOrderItemView[];
   perPerson: GroupOrderParticipant[];
   participantCount: number;
@@ -226,51 +236,57 @@ async function buildGroupOrderView(
 
   const sanitizedDesc = sanitizeCatalogTextDetailed(restaurant.description);
 
-  return {
-    ok: true,
-    view: {
-      groupOrder: {
-        id: group.id,
-        code: group.code,
-        hostName: group.hostName,
-        restaurantId: group.restaurantId,
-        status: group.status,
-        createdAt: group.createdAt.toISOString(),
-        expiresAt: group.expiresAt.toISOString(),
-        isExpired: expired,
-      },
-      restaurant: {
-        id: restaurant.id,
-        name: restaurant.name,
-        city: restaurant.city,
-        cuisine: restaurant.cuisine,
-        description: sanitizedDesc.text,
-        rating: restaurant.rating,
-        openHours: restaurant.openHours,
-        priceBand: restaurant.priceBand,
-        isOpen: restaurant.isOpen,
-        etaMinutes,
-      },
-      menu: menuRows.map((dish) => ({
-        id: dish.id,
-        restaurantId: dish.restaurantId,
-        name: dish.name,
-        vegType: dish.vegType,
-        jainFriendly: dish.jainFriendly,
-        spiceLevel: dish.spiceLevel,
-        allergens: dish.allergens,
-        price: dish.price,
-        prepMinutes: dish.prepMinutes,
-        rating: dish.rating,
-      })),
-      items,
-      perPerson,
-      participantCount: perPerson.length,
-      totalItems,
-      grandTotal,
+  const menu: GroupOrderMenuItemView[] = menuRows.map((dish) => ({
+    id: dish.id,
+    restaurantId: dish.restaurantId,
+    name: dish.name,
+    vegType: dish.vegType,
+    jainFriendly: dish.jainFriendly,
+    spiceLevel: dish.spiceLevel,
+    allergens: dish.allergens,
+    price: dish.price,
+    prepMinutes: dish.prepMinutes,
+    rating: dish.rating,
+  }));
+
+  const rawView: GroupOrderView = {
+    groupOrder: {
+      id: group.id,
+      code: group.code,
+      hostName: group.hostName,
+      restaurantId: group.restaurantId,
+      status: group.status,
+      createdAt: group.createdAt.toISOString(),
+      expiresAt: group.expiresAt.toISOString(),
+      isExpired: expired,
+    },
+    restaurant: {
+      id: restaurant.id,
+      name: restaurant.name,
+      city: restaurant.city,
+      cuisine: restaurant.cuisine,
+      description: sanitizedDesc.text,
+      rating: restaurant.rating,
+      openHours: restaurant.openHours,
+      priceBand: restaurant.priceBand,
+      isOpen: restaurant.isOpen,
       etaMinutes,
     },
+    menu,
+    menuGroups: buildMenuGroups(menu),
+    items,
+    perPerson,
+    participantCount: perPerson.length,
+    totalItems,
+    grandTotal,
+    etaMinutes,
   };
+
+  const normalized = normalizeGroupOrderView<ClientGroupOrderView>(
+    rawView as ClientGroupOrderView
+  ) as GroupOrderView;
+
+  return { ok: true, view: normalized };
 }
 
 export async function createGroupOrder(
@@ -679,7 +695,9 @@ export async function mergeGroupOrder(
     for (const { item, dish } of itemRows) {
       const line: MergedGroupItem = {
         id: item.id,
-        participantName: item.participantName,
+        participantName:
+          normalizeGroupOrderParticipantName(item.participantName) ||
+          item.participantName,
         dishId: dish.id,
         name: dish.name,
         quantity: item.quantity,

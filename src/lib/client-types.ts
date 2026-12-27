@@ -44,6 +44,7 @@ export type DishRecommendation = {
   jainFriendly?: boolean;
   spiceLevel?: number;
   allergens?: string[];
+  rating?: number;
   etaMinutes?: number;
   restaurantId: string;
   restaurantName?: string;
@@ -87,6 +88,21 @@ export type GroupOrderParticipant = {
   items: GroupOrderLineItem[];
 };
 
+export type GroupOrderMenuVariantOption = {
+  key: string;
+  variant: string;
+  dish: GroupOrderMenuItem;
+  memberDishIds: string[];
+  duplicateCount: number;
+};
+
+export type GroupOrderMenuGroup = {
+  key: string;
+  name: string;
+  variants: GroupOrderMenuVariantOption[];
+  memberDishIds: string[];
+};
+
 export type GroupOrderView = {
   groupOrder: {
     id: string;
@@ -111,6 +127,8 @@ export type GroupOrderView = {
     etaMinutes: number;
   };
   menu: GroupOrderMenuItem[];
+  /** Canonical base-dish groups with variant options; falls back to menu if absent. */
+  menuGroups?: GroupOrderMenuGroup[];
   items: GroupOrderLineItem[];
   perPerson: GroupOrderParticipant[];
   participantCount: number;
@@ -155,8 +173,22 @@ export type ChatToolTrace = {
   };
   /** Verified safe dishes from this get_menu result for compact UI cards. */
   recommendations?: DishRecommendation[];
+  /** Meal-weight clarified results contain ALL matching dishes across restaurants. */
+  recommendationScope?: "meal_weight";
+  recommendationWeight?: "light" | "heavy";
   /** Safe accompaniment suggestions attached ONLY to successful add_to_cart traces. */
   pairings?: DishRecommendation[];
+};
+
+export type ChatQuickOption = {
+  label: string;
+  prompt: string;
+  description?: string;
+};
+
+export type ChatPendingClarification = {
+  kind: "meal_weight";
+  originalText?: string;
 };
 
 export type PriorTurnHint = {
@@ -166,6 +198,8 @@ export type PriorTurnHint = {
   /** Verified safe recommendation-card names shown in the previous turn. */
   recommendedDishNames?: string[];
   assistantText?: string;
+  /** Pending meal-weight clarification awaiting a Light/Heavy reply. */
+  pendingMealWeight?: ChatPendingClarification;
 };
 
 export type OrderCancelledInfo = {
@@ -182,6 +216,10 @@ export type ChatMessage = {
   role: "user" | "assistant";
   content: string;
   traces?: ChatToolTrace[];
+  /** Actionable reply options (e.g. Light snack / tiffin vs Heavy full meal). */
+  options?: ChatQuickOption[];
+  /** Pending clarification metadata so chip replies survive history round-trips. */
+  pendingClarification?: ChatPendingClarification;
   /** Optional turn lifecycle state (assistant messages). */
   status?: ChatTurnStatus;
   /** Human-readable failure reason when status is error/interrupted. */

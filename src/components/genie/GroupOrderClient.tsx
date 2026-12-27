@@ -21,8 +21,11 @@ import { DishThumb } from "./DishThumb";
 import { FssaiMark } from "./FssaiMark";
 import { cn, formatDateTime, formatEta, inr } from "@/lib/utils";
 import { formatAllergenLabel } from "@/lib/ui/dishMedia";
+import { buildMenuGroups } from "@/lib/commerce/menuGrouping";
+import { normalizeGroupOrderView } from "@/lib/commerce/groupOrderSync";
 import type {
-  GroupOrderMenuItem,
+  GroupOrderMenuGroup,
+  GroupOrderMenuVariantOption,
   GroupOrderView,
 } from "@/lib/client-types";
 
@@ -57,7 +60,13 @@ export function GroupOrderClient({ code }: { code: string }) {
   const [nameError, setNameError] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<string | null>(null);
   const [pendingDishId, setPendingDishId] = React.useState<string | null>(null);
+  const [selectedVariantByGroup, setSelectedVariantByGroup] = React.useState<
+    Record<string, string>
+  >({});
   const nameInputRef = React.useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = React.useRef(0);
+  const mutationVersionRef = React.useRef(0);
+  const mutationInFlightRef = React.useRef(false);
 
   React.useEffect(() => {
     let saved = "";
@@ -83,7 +92,11 @@ export function GroupOrderClient({ code }: { code: string }) {
 
   const loadView = React.useCallback(
     async (opts?: { silent?: boolean }) => {
-      if (!opts?.silent) {
+      const silent = Boolean(opts?.silent);
+      if (silent && mutationInFlightRef.current) return;
+      const seq = ++loadSeqRef.current;
+      const versionAtStart = mutationVersionRef.current;
+      if (!silent) {
         setLoading(true);
         setLoadError(null);
       }
@@ -93,8 +106,18 @@ export function GroupOrderClient({ code }: { code: string }) {
           { cache: "no-store" }
         );
         const data = await res.json().catch(() => ({} as Record<string, unknown>));
+        // A newer local mutation or load superseded this response. Applying a
+        // stale poll would wipe a just-added member share.
+        if (seq !== loadSeqRef.current) return;
+        if (
+          silent &&
+          (mutationInFlightRef.current ||
+            versionAtStart !== mutationVersionRef.current)
+        ) {
+          return;
+        }
         if (!res.ok) {
-          if (!opts?.silent) {
+          if (!silent) {
             setLoadError(
               typeof data?.message === "string" && data.message
                 ? data.message
@@ -103,14 +126,14 @@ export function GroupOrderClient({ code }: { code: string }) {
           }
           return;
         }
-        setView(data as GroupOrderView);
+        setView(normalizeGroupOrderView(data as GroupOrderView));
         setLoadError(null);
       } catch {
-        if (!opts?.silent) {
+        if (!silent) {
           setLoadError("Network error while loading this group order.");
         }
       } finally {
-        if (!opts?.silent) setLoading(false);
+        if (!silent) setLoading(false);
       }
     },
     [code]
@@ -127,6 +150,7 @@ export function GroupOrderClient({ code }: { code: string }) {
   React.useEffect(() => {
     if (!pollActive) return;
     const timer = window.setInterval(() => {
+      if (mutationInFlightRef.current) return;
       void loadView({ silent: true });
     }, POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
@@ -140,7 +164,40 @@ export function GroupOrderClient({ code }: { code: string }) {
       view.restaurant.isOpen
   );
 
-  async function changeQuantity(dish: GroupOrderMenuItem, delta: 1 | -1) {
+  const menuGroups = React.useMemo<GroupOrderMenuGroup[]>(() => {
+    if (!view) return [];
+    if (Array.isArray(view.menuGroups) && view.menuGroups.length > 0) {
+      return view.menuGroups;
+    }
+    return buildMenuGroups(view.menu);
+  }, [view]);
+
+  const variantOptionCount = React.useMemo(
+    () => menuGroups.reduce((sum, group) => sum + group.variants.length, 0),
+    [menuGroups]
+  );
+
+  function participantShareForOption(
+    option: GroupOrderMenuVariantOption
+  ): { quantity: number; subtotal: number } {
+    if (!view || !normalizedName) return { quantity: 0, subtotal: 0 };
+    const memberIds = new Set(option.memberDishIds);
+    let quantity = 0;
+    let subtotal = 0;
+    for (const item of view.items) {
+      if (item.participantName !== normalizedName) continue;
+      if (!memberIds.has(item.dishId)) continue;
+      quantity += item.quantity;
+      subtotal += item.lineTotal;
+    }
+    return { quantity, subtotal };
+  }
+
+  async function changeQuantity(
+    group: GroupOrderMenuGroup,
+    option: GroupOrderMenuVariantOption,
+    delta: 1 | -1
+  ) {
     if (!view || pendingDishId) return;
     if (!normalizedName) {
       setNameError("Enter your name so friends know who ordered what.");
@@ -150,51 +207,59 @@ export function GroupOrderClient({ code }: { code: string }) {
     }
     if (!canEdit) return;
 
-    const existing =
-      delta < 0
-        ? view.items.find(
-            (item) =>
-              item.dishId === dish.id && item.participantName === normalizedName
-          )
-        : undefined;
-    const currentQty = existing
-      ? existing.quantity
-      : view.items.find(
-          (item) =>
-            item.dishId === dish.id && item.participantName === normalizedName
-        )?.quantity ?? 0;
-    const nextQty = currentQty + delta;
-    if (nextQty < 0) return;
-    if (nextQty > 10) {
+    const memberIds = new Set(option.memberDishIds);
+    const existingItems = view.items.filter(
+      (item) =>
+        item.participantName === normalizedName && memberIds.has(item.dishId)
+    );
+    const currentQty = existingItems.reduce((sum, item) => sum + item.quantity, 0);
+    const nextTotal = currentQty + delta;
+    if (nextTotal < 0) return;
+    if (nextTotal > 10) {
       setActionError("You can add up to 10 of one dish per person.");
       return;
     }
 
     setActionError(null);
     setNameError(null);
-    setPendingDishId(dish.id);
+    const pendingTargetId = existingItems[0]?.dishId ?? option.dish.id;
+    setPendingDishId(pendingTargetId);
+    mutationInFlightRef.current = true;
+    mutationVersionRef.current += 1;
+    let shouldReload = false;
     try {
       let res: Response;
-      if (nextQty === 0) {
-        const target =
-          existing ??
-          view.items.find(
-            (item) =>
-              item.dishId === dish.id && item.participantName === normalizedName
-          );
+      if (delta < 0) {
+        const target = existingItems[existingItems.length - 1];
         if (!target) return;
-        res = await fetch(
-          `/api/group-orders/${encodeURIComponent(code)}/items/${encodeURIComponent(target.id)}`,
-          { method: "DELETE" }
-        );
+        if (target.quantity > 1) {
+          res = await fetch(
+            `/api/group-orders/${encodeURIComponent(code)}/items`,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                participantName: normalizedName,
+                dishId: target.dishId,
+                quantity: target.quantity - 1,
+              }),
+            }
+          );
+        } else {
+          res = await fetch(
+            `/api/group-orders/${encodeURIComponent(code)}/items/${encodeURIComponent(target.id)}`,
+            { method: "DELETE" }
+          );
+        }
       } else {
+        const target = existingItems[0];
         res = await fetch(`/api/group-orders/${encodeURIComponent(code)}/items`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             participantName: normalizedName,
-            dishId: dish.id,
-            quantity: nextQty,
+            dishId: target?.dishId ?? option.dish.id,
+            quantity: (target?.quantity ?? 0) + 1,
           }),
         });
       }
@@ -213,14 +278,20 @@ export function GroupOrderClient({ code }: { code: string }) {
         "groupOrder" in data &&
         "items" in data
       ) {
-        setView(data as GroupOrderView);
+        const nextView = normalizeGroupOrderView(data as GroupOrderView);
+        mutationVersionRef.current += 1;
+        setView(nextView);
       } else {
-        await loadView({ silent: true });
+        shouldReload = true;
       }
     } catch {
       setActionError("Network error while updating this dish. Please try again.");
     } finally {
+      mutationInFlightRef.current = false;
       setPendingDishId(null);
+      if (shouldReload) {
+        void loadView({ silent: true });
+      }
     }
   }
 
@@ -513,11 +584,12 @@ export function GroupOrderClient({ code }: { code: string }) {
                   Menu
                 </h2>
                 <span className="text-[11px] text-[var(--color-text-muted)]">
-                  <span className="font-mono tabular-nums">{view.menu.length}</span> dishes ·
+                  <span className="font-mono tabular-nums">{menuGroups.length}</span> dishes ·{" "}
+                  <span className="font-mono tabular-nums">{variantOptionCount}</span> options ·
                   live menu prices
                 </span>
               </div>
-              {view.menu.length === 0 ? (
+              {menuGroups.length === 0 ? (
                 <Card className="px-4 py-8 text-center">
                   <p className="text-sm font-semibold text-[var(--color-text-primary)]">
                     No dishes listed right now
@@ -528,19 +600,43 @@ export function GroupOrderClient({ code }: { code: string }) {
                 </Card>
               ) : (
                 <div className="space-y-2.5">
-                  {view.menu.map((dish) => {
-                    const existing = normalizedName
-                      ? view.items.find(
-                          (item) =>
-                            item.dishId === dish.id &&
-                            item.participantName === normalizedName
-                        )
-                      : undefined;
-                    const qty = existing?.quantity ?? 0;
-                    const pending = pendingDishId === dish.id;
+                  {menuGroups.map((group) => {
+                    const existingGroupVariant =
+                      normalizedName && view
+                        ? group.variants.find((variant) =>
+                            view.items.some(
+                              (item) =>
+                                item.participantName === normalizedName &&
+                                variant.memberDishIds.includes(item.dishId)
+                            )
+                          )
+                        : undefined;
+                    const explicitVariantKey = selectedVariantByGroup[group.key];
+                    const selectedOption =
+                      group.variants.find(
+                        (variant) => variant.key === explicitVariantKey
+                      ) ??
+                      existingGroupVariant ??
+                      group.variants.find((variant) => variant.key === "regular") ??
+                      group.variants[0];
+                    if (!selectedOption) return null;
+                    const dish = selectedOption.dish;
+                    const share = participantShareForOption(selectedOption);
+                    const qty = share.quantity;
+                    const pending = Boolean(
+                      pendingDishId &&
+                        selectedOption.memberDishIds.includes(pendingDishId)
+                    );
+                    const optionLabel =
+                      selectedOption.variant === "Regular"
+                        ? group.name
+                        : `${group.name} (${selectedOption.variant})`;
+                    const showSingleVariantBadge =
+                      group.variants.length === 1 &&
+                      selectedOption.variant !== "Regular";
                     return (
                       <Card
-                        key={dish.id}
+                        key={group.key}
                         className={cn(
                           "p-3 sm:p-3.5",
                           qty > 0 &&
@@ -560,9 +656,16 @@ export function GroupOrderClient({ code }: { code: string }) {
                           <div className="min-w-0 flex-1">
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0">
-                                <p className="text-sm font-semibold leading-snug text-[var(--color-text-primary)]">
-                                  {dish.name}
-                                </p>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="text-sm font-semibold leading-snug text-[var(--color-text-primary)]">
+                                    {group.name}
+                                  </p>
+                                  {showSingleVariantBadge && (
+                                    <span className="rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-text-secondary)]">
+                                      {selectedOption.variant}
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
                                   <FssaiMark
                                     vegType={dish.vegType}
@@ -583,6 +686,52 @@ export function GroupOrderClient({ code }: { code: string }) {
                                 {inr(dish.price)}
                               </span>
                             </div>
+                            {group.variants.length > 1 && (
+                              <div
+                                role="radiogroup"
+                                aria-label={`Choose size or variant for ${group.name}`}
+                                className="mt-2 flex flex-wrap gap-1.5"
+                              >
+                                {group.variants.map((variant) => {
+                                  const active = variant.key === selectedOption.key;
+                                  const variantQty =
+                                    participantShareForOption(variant).quantity;
+                                  return (
+                                    <button
+                                      key={variant.key}
+                                      type="button"
+                                      role="radio"
+                                      aria-checked={active}
+                                      onClick={() =>
+                                        setSelectedVariantByGroup((prev) => ({
+                                          ...prev,
+                                          [group.key]: variant.key,
+                                        }))
+                                      }
+                                      className={cn(
+                                        "inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] motion-reduce:transition-none md:min-h-[36px]",
+                                        active
+                                          ? "border-[var(--color-brand-primary)] bg-[var(--color-bg-accent-tint)] text-[var(--color-brand-text)]"
+                                          : "border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-strong)]"
+                                      )}
+                                    >
+                                      <span>{variant.variant}</span>
+                                      <span className="font-mono text-[10px] tabular-nums text-[var(--color-text-muted)]">
+                                        {inr(variant.dish.price)}
+                                      </span>
+                                      {variantQty > 0 && (
+                                        <span
+                                          className="inline-flex min-w-[1.15rem] items-center justify-center rounded-full bg-[var(--color-brand-primary)] px-1 font-mono text-[9px] font-semibold leading-[1.15rem] tabular-nums text-white"
+                                          aria-label={`${variantQty} in your share`}
+                                        >
+                                          {variantQty}
+                                        </span>
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
                             {Array.isArray(dish.allergens) && dish.allergens.length > 0 && (
                               <div className="mt-1.5 flex flex-wrap gap-1">
                                 {dish.allergens.map((allergen) => (
@@ -604,7 +753,7 @@ export function GroupOrderClient({ code }: { code: string }) {
                                     </span>{" "}
                                     in your share ·{" "}
                                     <span className="font-mono tabular-nums text-[var(--color-text-secondary)]">
-                                      {inr(qty * dish.price)}
+                                      {inr(share.subtotal)}
                                     </span>
                                   </>
                                 ) : (
@@ -614,9 +763,11 @@ export function GroupOrderClient({ code }: { code: string }) {
                               <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] p-1">
                                 <button
                                   type="button"
-                                  onClick={() => void changeQuantity(dish, -1)}
+                                  onClick={() =>
+                                    void changeQuantity(group, selectedOption, -1)
+                                  }
                                   disabled={!canEdit || pendingDishId !== null || qty === 0}
-                                  aria-label={`Decrease ${dish.name} quantity`}
+                                  aria-label={`Decrease ${optionLabel} quantity`}
                                   className="inline-flex h-11 w-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-border-strong)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none md:h-9 md:w-9 md:min-h-[36px] md:min-w-[36px]"
                                 >
                                   {pending ? (
@@ -632,15 +783,17 @@ export function GroupOrderClient({ code }: { code: string }) {
                                 <span
                                   className="min-w-[1.5rem] text-center font-mono text-xs font-semibold tabular-nums text-[var(--color-text-primary)]"
                                   aria-live="polite"
-                                  aria-label={`${dish.name} quantity ${qty}`}
+                                  aria-label={`${optionLabel} quantity ${qty}`}
                                 >
                                   {qty}
                                 </span>
                                 <button
                                   type="button"
-                                  onClick={() => void changeQuantity(dish, 1)}
+                                  onClick={() =>
+                                    void changeQuantity(group, selectedOption, 1)
+                                  }
                                   disabled={!canEdit || pendingDishId !== null || qty >= 10}
-                                  aria-label={`Increase ${dish.name} quantity`}
+                                  aria-label={`Increase ${optionLabel} quantity`}
                                   className="inline-flex h-11 w-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-border-strong)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-brand-primary)] disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none md:h-9 md:w-9 md:min-h-[36px] md:min-w-[36px]"
                                 >
                                   {pending ? (

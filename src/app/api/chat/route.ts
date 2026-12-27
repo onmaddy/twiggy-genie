@@ -37,6 +37,24 @@ import {
   type PriorMenuContext,
   type PriorMenuDish,
 } from "@/lib/agent/followup";
+import {
+  clearMealWeightPending,
+  detectMealWeightChoice,
+  detectMealWeightQuery,
+  isMealWeightClarificationText,
+  mealWeightClarificationText,
+  MEAL_WEIGHT_OPTIONS,
+  parseMealWeightConstraints,
+  peekMealWeightPending,
+  rememberMealWeightPending,
+  sanitizeMealWeightOriginal,
+  sanitizeMealWeightPending,
+  type MealWeightConstraints,
+} from "@/lib/agent/mealWeight";
+import {
+  findMealWeightDishes,
+  type MealWeightSearchResult,
+} from "@/lib/agent/mealWeightSearch";
 import { executeBoundTool, TOOL_NAMES, summarizeArgs, type ToolName } from "@/lib/agent/tools";
 import { getCartPayload } from "@/lib/commerce/cartView";
 import {
@@ -370,12 +388,81 @@ export async function POST(req: Request) {
   }
   const latestUserText = history[history.length - 1].content;
   let prevAssistantMsg = "";
+  let prevAssistantIndex = -1;
   for (let i = history.length - 2; i >= 0; i--) {
     if (history[i].role === "assistant") {
       prevAssistantMsg = history[i].content;
+      prevAssistantIndex = i;
       break;
     }
   }
+
+  type MealWeightAction =
+    | { kind: "clarify"; constraints: MealWeightConstraints; originalText: string }
+    | {
+        kind: "resolve";
+        weight: "light" | "heavy";
+        constraints: MealWeightConstraints;
+        originalText: string;
+      };
+  const historyPendingMealWeightOriginal = (() => {
+    if (prevAssistantIndex < 0) return null;
+    if (!isMealWeightClarificationText(prevAssistantMsg)) return null;
+    for (let i = prevAssistantIndex - 1; i >= 0; i--) {
+      if (history[i].role !== "user") continue;
+      const cleaned = sanitizeMealWeightOriginal(history[i].content);
+      if (cleaned) return cleaned;
+    }
+    return null;
+  })();
+  const directMealWeightQuery = detectMealWeightQuery(latestUserText);
+  let mealWeightAction: MealWeightAction | null = null;
+  if (directMealWeightQuery) {
+    const originalText = sanitizeMealWeightOriginal(latestUserText);
+    if (directMealWeightQuery.explicitWeight) {
+      mealWeightAction = {
+        kind: "resolve",
+        weight: directMealWeightQuery.explicitWeight,
+        constraints: directMealWeightQuery.constraints,
+        originalText,
+      };
+    } else {
+      mealWeightAction = {
+        kind: "clarify",
+        constraints: directMealWeightQuery.constraints,
+        originalText,
+      };
+    }
+  } else {
+    const choice = detectMealWeightChoice(latestUserText);
+    if (choice) {
+      const priorPending = sanitizeMealWeightPending(body.priorTurn);
+      const pendingOriginal =
+        priorPending?.originalText ||
+        historyPendingMealWeightOriginal ||
+        peekMealWeightPending(user.id)?.originalText ||
+        "";
+      const pendingConstraints = pendingOriginal
+        ? parseMealWeightConstraints(pendingOriginal)
+        : null;
+      if (pendingOriginal && pendingConstraints) {
+        mealWeightAction = {
+          kind: "resolve",
+          weight: choice,
+          constraints: pendingConstraints,
+          originalText: pendingOriginal,
+        };
+      }
+    }
+  }
+  // Pending clarification memory is short-lived and per-user; new broad
+  // queries replace it, resolved/unrelated turns clear it.
+  if (mealWeightAction?.kind === "clarify") {
+    rememberMealWeightPending(user.id, mealWeightAction.originalText);
+  } else {
+    clearMealWeightPending(user.id);
+  }
+
   const hasSavedAddress = hasUsableDeliveryAddress(user.address);
   const addressPending =
     !hasSavedAddress && ADDRESS_FOLLOWUP_CUE_RE.test(prevAssistantMsg);
@@ -402,15 +489,21 @@ export async function POST(req: Request) {
     : emptyCartFollowupFastPath
     ? "empty_cart_followup"
     : undefined;
-  const cancelIntent = fastPath
-    ? null
-    : classifyCancelIntent(latestUserText, prevAssistantMsg);
+  const cancelIntent =
+    fastPath || mealWeightAction
+      ? null
+      : classifyCancelIntent(latestUserText, prevAssistantMsg);
   let orderFlowIntent =
-    fastPath || cancelIntent
+    fastPath || cancelIntent || mealWeightAction
       ? null
       : classifyOrderFlowIntent(latestUserText, prevAssistantMsg);
   const followupPlan =
-    fastPath || cancelIntent || orderFlowIntent || parsedAddressReply || addressPending
+    fastPath ||
+    cancelIntent ||
+    orderFlowIntent ||
+    parsedAddressReply ||
+    addressPending ||
+    mealWeightAction
       ? null
       : resolveFollowupPlan(user.id, latestUserText, prevAssistantMsg, body.priorTurn);
   // "order it" with no referenced dish acts on the current cart (falls back to
@@ -550,6 +643,70 @@ export async function POST(req: Request) {
         const totalText =
           Number.isFinite(total) && total > 0 ? ` (total ${inr(total)})` : "";
         return `Orders above ₹2,000 require a second explicit confirmation${totalText}. Reply "yes, confirm this order above ₹2,000" or tap Confirm & Place Order twice in Live Cart to place it. Your order has not been placed yet.`;
+      };
+      const formatMealWeightReply = (
+        result: MealWeightSearchResult,
+        constraints: MealWeightConstraints,
+        weight: "light" | "heavy"
+      ): string => {
+        const label =
+          weight === "heavy" ? "heavy full-meal" : "light snack / tiffin";
+        const budgetText = `under ${inr(constraints.maxPrice)}`;
+        const dietText = constraints.requestedDiet
+          ? ` (${constraints.requestedDiet === "nonveg" ? "non-veg" : constraints.requestedDiet})`
+          : "";
+        const avoidText = constraints.avoidAllergens.length
+          ? ` · no ${constraints.avoidAllergens
+              .map((a) => a.replace(/_/g, " "))
+              .join(", ")}`
+          : "";
+        if (!result.matches.length) {
+          return `No safe ${label} options fit ${budgetText}${dietText}${avoidText} at open restaurants in ${result.city} while keeping your diet and allergen guards. Try raising your budget a little or pick the other meal type — I won't loosen diet or allergen safety.`;
+        }
+        type BaseSummary = {
+          min: number;
+          max: number;
+          count: number;
+          restaurants: Set<string>;
+        };
+        const byBase = new Map<string, BaseSummary>();
+        for (const match of result.matches) {
+          const price = Number(match.recommendation.price ?? 0);
+          const current = byBase.get(match.baseName) ?? {
+            min: price,
+            max: price,
+            count: 0,
+            restaurants: new Set<string>(),
+          };
+          current.min = Math.min(current.min, price);
+          current.max = Math.max(current.max, price);
+          current.count += 1;
+          current.restaurants.add(match.restaurantName);
+          byBase.set(match.baseName, current);
+        }
+        const lines = Array.from(byBase.entries())
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([name, summary]) => {
+            const range =
+              summary.min === summary.max
+                ? inr(summary.min)
+                : `${inr(summary.min)}–${inr(summary.max)}`;
+            return `- ${name} — ${range} (${summary.count} ${
+              summary.count === 1 ? "option" : "options"
+            } at ${summary.restaurants.size} ${
+              summary.restaurants.size === 1 ? "restaurant" : "restaurants"
+            })`;
+          });
+        const count = result.matches.length;
+        return `Found all ${count} safe ${label} ${
+          count === 1 ? "option" : "options"
+        } ${budgetText}${dietText}${avoidText} across ${result.restaurantCount} open ${
+          result.restaurantCount === 1 ? "restaurant" : "restaurants"
+        } in ${result.city}:\n\n${lines.join(
+          "\n"
+        )}\n\nAll ${count} matched ${
+          count === 1 ? "dish is" : "dishes are"
+        } shown below — tap Add on any card or ask me to add one.`;
       };
       const formatPlacedReply = (
         order: Record<string, any> | null | undefined
@@ -1562,6 +1719,78 @@ export async function POST(req: Request) {
                 ? GREETING_REPEAT_REPLY
                 : GREETING_REPLY
               : EMPTY_CART_FOLLOWUP_REPLY
+          );
+          sendDone();
+          return;
+        }
+
+        if (mealWeightAction) {
+          if (mealWeightAction.kind === "clarify") {
+            send({
+              type: "options",
+              options: MEAL_WEIGHT_OPTIONS,
+              pendingClarification: {
+                kind: "meal_weight",
+                originalText: mealWeightAction.originalText,
+              },
+            });
+            sendText(
+              mealWeightClarificationText(
+                mealWeightAction.constraints,
+                user.diet
+              )
+            );
+            sendDone();
+            return;
+          }
+          const startedAt = Date.now();
+          const result = await findMealWeightDishes(
+            user,
+            mealWeightAction.constraints,
+            mealWeightAction.weight
+          );
+          const recommendations = result.matches.map((m) => m.recommendation);
+          const argsBits = [
+            `meal_weight: ${mealWeightAction.weight}`,
+            `max_price: ${mealWeightAction.constraints.maxPrice}`,
+            ...(mealWeightAction.constraints.requestedDiet
+              ? [`diet: ${mealWeightAction.constraints.requestedDiet}`]
+              : []),
+            ...(mealWeightAction.constraints.avoidAllergens.length
+              ? [
+                  `avoid: ${mealWeightAction.constraints.avoidAllergens.join(
+                    ","
+                  )}`,
+                ]
+              : []),
+          ];
+          send({
+            type: "tool_trace",
+            name: "get_menu",
+            argsSummary: argsBits.join(", "),
+            result: {
+              ok: true,
+              mode: "meal_weight",
+              weight: mealWeightAction.weight,
+              maxPrice: mealWeightAction.constraints.maxPrice,
+              city: result.city,
+              restaurantCount: result.restaurantCount,
+              matchCount: recommendations.length,
+              uniqueDishNames: result.uniqueDishNames,
+            },
+            errorCode: null,
+            isError: false,
+            durationMs: Date.now() - startedAt,
+            ...(recommendations.length ? { recommendations } : {}),
+            recommendationScope: "meal_weight",
+            recommendationWeight: mealWeightAction.weight,
+          });
+          sendText(
+            formatMealWeightReply(
+              result,
+              mealWeightAction.constraints,
+              mealWeightAction.weight
+            )
           );
           sendDone();
           return;

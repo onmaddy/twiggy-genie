@@ -414,7 +414,28 @@ function buildPriorTurnHint(list: ChatMessage[]): PriorTurnHint | undefined {
     if (fromArgs && !fallbackRestaurantId) fallbackRestaurantId = fromArgs;
   }
   if (!restaurantId && fallbackRestaurantId) restaurantId = fallbackRestaurantId;
-  if (!restaurantId) return undefined;
+  const pendingMealWeight =
+    message.pendingClarification?.kind === "meal_weight"
+      ? {
+          kind: "meal_weight" as const,
+          ...(message.pendingClarification.originalText
+            ? {
+                originalText: message.pendingClarification.originalText
+                  .replace(/[\u0000-\u001f\u007f]/g, " ")
+                  .replace(/\s+/g, " ")
+                  .trim()
+                  .slice(0, 220),
+              }
+            : {}),
+        }
+      : undefined;
+  if (!restaurantId) {
+    if (!pendingMealWeight) return undefined;
+    return {
+      assistantText: message.content.trim().slice(0, 600),
+      pendingMealWeight,
+    };
+  }
   return {
     restaurantId,
     ...(restaurantName ? { restaurantName } : {}),
@@ -423,19 +444,46 @@ function buildPriorTurnHint(list: ChatMessage[]): PriorTurnHint | undefined {
       ? { recommendedDishNames: [...new Set(recommendedDishNames)] }
       : {}),
     assistantText: message.content.trim().slice(0, 600),
+    ...(pendingMealWeight ? { pendingMealWeight } : {}),
   };
 }
 
 /** Latest verified get_menu safe recommendations for a completed assistant turn. */
 function recommendationsForMessage(
   m: ChatMessage
-): { items: DishRecommendation[]; restaurantName?: string } | null {
+): {
+  items: DishRecommendation[];
+  restaurantName?: string;
+  scope?: "meal_weight";
+  weight?: "light" | "heavy";
+} | null {
   const traces = m.traces ?? [];
   for (let i = traces.length - 1; i >= 0; i--) {
     const trace = traces[i];
     if (trace.name !== "get_menu" || trace.isError) continue;
     const recs = trace.recommendations ?? [];
     if (!recs.length) continue;
+    if (trace.recommendationScope === "meal_weight") {
+      // Clarified Light/Heavy results are already canonicalized per
+      // (restaurant, base dish) server-side. Show ALL of them (deduped only
+      // by real dish id) — never truncate to 3 cards or collapse across
+      // restaurants.
+      const seenIds = new Set<string>();
+      const items = recs.filter((dish) => {
+        const id = typeof dish?.id === "string" ? dish.id.trim() : "";
+        if (!id || seenIds.has(id)) return false;
+        seenIds.add(id);
+        return true;
+      });
+      if (!items.length) continue;
+      return {
+        items,
+        scope: "meal_weight",
+        ...(trace.recommendationWeight
+          ? { weight: trace.recommendationWeight }
+          : {}),
+      };
+    }
     // Deduplicate by dishId AND base-dish slug so variants of the same dish
     // never fill the primary cards.
     const seenDishIds = new Set<string>();
@@ -829,6 +877,60 @@ export const ChatPanel = React.forwardRef<
           ? "Reviewing guardrail…"
           : TOOL_PHASES[trace.name] ?? "Working…";
         setPhase(nextPhase);
+      } else if (event.type === "options" && Array.isArray(event.options)) {
+        const options = event.options
+          .filter((opt: unknown): opt is Record<string, unknown> => {
+            if (!opt || typeof opt !== "object") return false;
+            const o = opt as Record<string, unknown>;
+            return (
+              typeof o.label === "string" &&
+              o.label.trim().length > 0 &&
+              typeof o.prompt === "string" &&
+              o.prompt.trim().length > 0
+            );
+          })
+          .slice(0, 4)
+          .map((o: Record<string, unknown>) => ({
+            label: String(o.label).trim().slice(0, 60),
+            prompt: String(o.prompt).trim().slice(0, 120),
+            ...(typeof o.description === "string" && o.description.trim()
+              ? { description: String(o.description).trim().slice(0, 140) }
+              : {}),
+          }));
+        const pendingRaw = event.pendingClarification;
+        const pendingClarification =
+          pendingRaw &&
+          typeof pendingRaw === "object" &&
+          (pendingRaw as Record<string, unknown>).kind === "meal_weight"
+            ? {
+                kind: "meal_weight" as const,
+                ...(typeof (pendingRaw as Record<string, unknown>).originalText ===
+                "string"
+                  ? {
+                      originalText: String(
+                        (pendingRaw as Record<string, unknown>).originalText
+                      )
+                        .replace(/[\u0000-\u001f\u007f]/g, " ")
+                        .replace(/\s+/g, " ")
+                        .trim()
+                        .slice(0, 220),
+                    }
+                  : {}),
+              }
+            : undefined;
+        if (options.length) {
+          applyMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? {
+                    ...m,
+                    options,
+                    ...(pendingClarification ? { pendingClarification } : {}),
+                  }
+                : m
+            )
+          );
+        }
       } else if (event.type === "meta") {
         const metaEntry: {
           at: string;
@@ -1497,6 +1599,18 @@ export const ChatPanel = React.forwardRef<
           messages.map((m, idx) => {
             const isLast = idx === messages.length - 1;
             const recs = m.role === "assistant" ? recommendationsForMessage(m) : null;
+            const recsRestaurantCount = recs
+              ? new Set(
+                  recs.items
+                    .map((dish) => dish.restaurantName)
+                    .filter((name): name is string => Boolean(name))
+                ).size
+              : 0;
+            const showQuickOptions =
+              m.role === "assistant" &&
+              isLast &&
+              (m.status === undefined || m.status === "done") &&
+              (m.options?.length ?? 0) > 0;
             const pairings = m.role === "assistant" ? pairingsForMessage(m) : [];
             const receipt = m.role === "assistant" ? receiptForMessage(m) : null;
             const placedOrderId =
@@ -1582,6 +1696,31 @@ export const ChatPanel = React.forwardRef<
                       </div>
                     )
                   )}
+                  {showQuickOptions && (
+                    <div
+                      className="mt-2.5 flex flex-wrap items-center gap-2"
+                      role="group"
+                      aria-label="Choose a meal type"
+                    >
+                      <span className="text-[11px] font-medium text-[var(--color-text-muted)]">
+                        Choose one:
+                      </span>
+                      {m.options!.map((option) => (
+                        <Button
+                          key={`${option.label}:${option.prompt}`}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          title={option.description || option.prompt}
+                          onClick={() => send(option.prompt)}
+                          disabled={streaming || confirming}
+                          className="rounded-full border-[var(--color-brand-primary)]/35 bg-[var(--color-bg-accent-tint)] font-semibold text-[var(--color-brand-text)] hover:border-[var(--color-brand-primary)] hover:bg-[var(--color-bg-surface)]"
+                        >
+                          {option.label}
+                        </Button>
+                      ))}
+                    </div>
+                  )}
                   {m.role === "assistant" && recs && recs.items.length > 0 && (
                     <div className="mt-2.5">
                       <p className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-[var(--color-border-subtle)] bg-[var(--color-bg-canvas)] px-2.5 py-1 text-[11px] font-semibold text-[var(--color-text-secondary)]">
@@ -1590,14 +1729,31 @@ export const ChatPanel = React.forwardRef<
                           className="text-[var(--color-veg-green)]"
                           aria-hidden="true"
                         />
-                        Verified safe picks
-                        {recs.restaurantName ? ` from ${recs.restaurantName}` : ""}
+                        {recs.scope === "meal_weight"
+                          ? `All ${recs.items.length} matching ${
+                              recs.weight === "heavy"
+                                ? "heavy full meals"
+                                : "light snack / tiffin options"
+                            }${
+                              recsRestaurantCount > 1
+                                ? ` across ${recsRestaurantCount} restaurants`
+                                : ""
+                            }`
+                          : `Verified safe picks${
+                              recs.restaurantName
+                                ? ` from ${recs.restaurantName}`
+                                : ""
+                            }`}
                       </p>
                       <div className="grid gap-2">
                         {recs.items.map((dish) => (
                           <DishRecommendationCard
                             key={dish.id}
                             dish={dish}
+                            showRestaurant={
+                              recs.scope === "meal_weight" &&
+                              recsRestaurantCount > 1
+                            }
                             cartQuantity={cartQuantities.get(dish.id) ?? 0}
                             disabled={streaming || confirming}
                             onAddDish={onAddDish}
